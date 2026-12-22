@@ -54,8 +54,9 @@
 #define PKT_AUTH             0x0A
 #define PKT_NET_INFO         0x0B
 #define PKT_OTA_ACK          0x0C
+#define PKT_TARGET_NEXT      0x0D
 
-#define FW_VERSION_STR       "6.0"
+#define FW_VERSION_STR       "6.1"
 
 #define FLAG_AUTO_ENTER      0x01
 #define FLAG_REVIEW_MODE     0x02
@@ -179,6 +180,8 @@ static volatile int64_t s_wifi_next_try_ms = 0;
 static volatile uint8_t s_last_disc_reason = 0;
 static volatile int s_tcp_sock = -1;
 static volatile bool s_via_vps = false;
+static char s_vps_target[16] = {0};
+static volatile uint8_t s_vps_online_cnt = 0;
 static volatile uint8_t s_wifi_try_idx = 0;
 static volatile uint8_t s_wifi_fail_cnt = 0;
 static uint8_t s_psk_ring_idx = 1; // rotates slots 1..2 on auto-sync so slot 0 (Home) stays safe
@@ -676,6 +679,8 @@ static void tcp_close_locked(void) {
         s_tcp_sock = -1;
     }
     s_via_vps = false;
+    s_vps_target[0] = '\0';
+    s_vps_online_cnt = 0;
 }
 
 static bool tcp_write_frame(const uint8_t *frame, size_t total) {
@@ -916,6 +921,31 @@ static void handle_host_line(const char *line, bool from_usb) {
     else s_last_wifi_host_ms = t;
 
     if (strcmp(line, "SLV:PING") == 0) return;
+
+    // Multi-Computer VPS Router target notification: SLV:TGT:<NAME>:<ONLINE_COUNT>
+    if (strncmp(line, "SLV:TGT:", 8) == 0) {
+        const char *body = line + 8;
+        const char *colon = strchr(body, ':');
+        size_t nlen = colon ? (size_t)(colon - body) : strlen(body);
+        if (nlen >= sizeof(s_vps_target)) nlen = sizeof(s_vps_target) - 1;
+        memcpy(s_vps_target, body, nlen);
+        s_vps_target[nlen] = '\0';
+        int cnt = colon ? atoi(colon + 1) : 1;
+        s_vps_online_cnt = (cnt > 0 && cnt < 100) ? (uint8_t)cnt : 0;
+        if (!s_recording && !s_ota_active) {
+            char msg[64];
+            if (strcmp(s_vps_target, "NONE") == 0 || s_vps_online_cnt == 0) {
+                snprintf(msg, sizeof(msg), "No PC online on VPS");
+                set_ui_state(UI_STATE_ERROR, msg, 3000);
+            } else {
+                snprintf(msg, sizeof(msg), "PC: %s (%u online)", s_vps_target, (unsigned)s_vps_online_cnt);
+                set_ui_state(UI_STATE_DONE, msg, 2500);
+                s_tone_req = TONE_START;
+            }
+            wake_screen();
+        }
+        return;
+    }
 
     // Live AI Thinking / Working status indicator
     if (strncmp(line, "SLV:AI:THINK:", 13) == 0) {
@@ -1520,17 +1550,21 @@ static void wifi_link_task(void *arg) {
             char lan_ip[20] = {0};
             uint16_t lan_port = SLV_TCP_PORT;
 
-            // 1) Try local LAN UDP discovery first (instant when at home)
-            if (discover_host_udp(lan_ip, sizeof(lan_ip), &lan_port)) {
+            // 1) Prefer VPS Multi-Computer Router first when configured (enables MAC/LNX/WIN switching everywhere!)
+            if (s_vps_host[0] != '\0') {
+                sock = connect_host_tcp(s_vps_host, s_vps_port, 4);
+                if (sock >= 0) is_vps = true;
+            }
+            // 2) Fallback to local LAN UDP discovery (works offline/when VPS unreachable)
+            if (sock < 0 && discover_host_udp(lan_ip, sizeof(lan_ip), &lan_port)) {
                 sock = connect_host_tcp(lan_ip, lan_port, 2);
                 if (sock >= 0 && strcmp(lan_ip, s_host_ip_str) != 0) {
                     snprintf(s_host_ip_str, sizeof(s_host_ip_str), "%s", lan_ip);
                     nvs_save_host_ip(s_host_ip_str);
                 }
             }
-            // 2) Try saved LAN host IP directly (only if same /24 subnet)
+            // 3) Fallback to saved LAN host IP directly (only if same /16 prefix)
             if (sock < 0 && s_host_ip_str[0] != '\0') {
-                // Quick prefix match on first 2 octets so we don't wait 2s on iPhone hotspot
                 const char *dot2a = strchr(s_wifi_ip_str, '.');
                 const char *dot2b = strchr(s_host_ip_str, '.');
                 if (dot2a && dot2b) {
@@ -1541,11 +1575,6 @@ static void wifi_link_task(void *arg) {
                         sock = connect_host_tcp(s_host_ip_str, SLV_TCP_PORT, 2);
                     }
                 }
-            }
-            // 3) Failover to remote VPS tunnel!
-            if (sock < 0 && s_vps_host[0] != '\0') {
-                sock = connect_host_tcp(s_vps_host, s_vps_port, 4);
-                if (sock >= 0) is_vps = true;
             }
 
             if (sock >= 0) {
@@ -1842,7 +1871,7 @@ static void build_ui(void) {
     lv_obj_t *title = lv_label_create(s_voice_cont);
     lv_obj_set_style_text_font(title, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(title, lv_color_hex(0x94A3B8), 0);
-    lv_label_set_text(title, "SPACELINK VOICE v6.0");
+    lv_label_set_text(title, "SPACELINK VOICE v6.1");
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 8);
 
     s_ring = lv_obj_create(s_voice_cont);
@@ -1919,7 +1948,7 @@ static void build_ui(void) {
     lv_obj_set_style_text_font(hint, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(hint, lv_color_hex(0x64748B), 0);
     lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(hint, "OK:Talk | DN:Free(2x:WiFi)\nUP:Mute(Hold:Mode)");
+    lv_label_set_text(hint, "OK:Talk | DN:Free(Hold:PC)\nUP:Mute(Hold:Mode) 2xDN:WiFi");
     lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -5);
 
     // ---- View 2 & 3: Shared Page Canvas ----
@@ -2041,8 +2070,19 @@ static void refresh_ui(void) {
             lv_obj_set_style_text_color(s_lbl_link, lv_color_hex(0x38BDF8), 0);
         }
     } else if (w_link) {
-        lv_label_set_text(s_lbl_link, s_via_vps ? "VPS" : "WIFI");
-        lv_obj_set_style_text_color(s_lbl_link, lv_color_hex(s_via_vps ? 0xA855F7 : 0x38BDF8), 0);
+        if (s_via_vps) {
+            if (s_vps_target[0] != '\0' && strcmp(s_vps_target, "NONE") != 0) {
+                char lbuf[24];
+                snprintf(lbuf, sizeof(lbuf), "VPS:%.8s", s_vps_target);
+                lv_label_set_text(s_lbl_link, lbuf);
+            } else {
+                lv_label_set_text(s_lbl_link, "VPS");
+            }
+            lv_obj_set_style_text_color(s_lbl_link, lv_color_hex(0xA855F7), 0);
+        } else {
+            lv_label_set_text(s_lbl_link, "WIFI");
+            lv_obj_set_style_text_color(s_lbl_link, lv_color_hex(0x38BDF8), 0);
+        }
     } else if (s_wifi_got_ip) {
         lv_label_set_text(s_lbl_link, "WIFI OK");
         lv_obj_set_style_text_color(s_lbl_link, lv_color_hex(0xF59E0B), 0);
@@ -2398,10 +2438,19 @@ void app_main(void) {
                         s_portal_req_start = true;
                     } else if (msg.ev == BSP_BTN_LONG && !s_recording) {
                         s_down_long_handled = true;
-                        s_gain_level = (uint8_t)((s_gain_level + 1) % 3);
-                        nvs_save_prefs();
-                        static const char *GN[3] = {"Mic gain: LOW", "Mic gain: MID", "Mic gain: HIGH"};
-                        set_ui_state(UI_STATE_READY, GN[s_gain_level], 1500);
+                        if (s_via_vps && s_tcp_sock >= 0) {
+                            // Switch target computer on VPS Multi-Host Router (MAC <-> LNX <-> WIN)
+                            uint8_t next = 1;
+                            s_ai_busy = 0;
+                            tts_reset();
+                            transport_send_packet(PKT_TARGET_NEXT, &next, 1, false, true);
+                            set_ui_state(UI_STATE_READY, "Switching PC...", 2500);
+                        } else {
+                            s_gain_level = (uint8_t)((s_gain_level + 1) % 3);
+                            nvs_save_prefs();
+                            static const char *GN[3] = {"Mic gain: LOW", "Mic gain: MID", "Mic gain: HIGH"};
+                            set_ui_state(UI_STATE_READY, GN[s_gain_level], 1500);
+                        }
                     } else if (msg.ev == BSP_BTN_CLICK && !s_down_long_handled) {
                         if (s_tts_active) stop_tts_and_notify_host();
                         if (!s_recording) {
