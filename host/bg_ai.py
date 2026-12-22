@@ -35,36 +35,99 @@ def _find_cli(name: str) -> str | None:
     found = shutil.which(name)
     if found:
         return found
-    extra_dirs = [
-        Path.home() / ".local" / "bin",
-        Path.home() / ".npm-global" / "bin",
+
+    home = Path.home()
+    candidates: list[Path] = []
+    # macOS Desktop App bundled CLIs
+    if sys.platform == "darwin":
+        if name == "codex":
+            candidates.extend(
+                [
+                    Path("/Applications/Codex.app/Contents/Resources/codex"),
+                    home / "Applications/Codex.app/Contents/Resources/codex",
+                ]
+            )
+        elif name == "agy":
+            candidates.extend(
+                [
+                    Path("/Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
+                    home / "Applications/Antigravity.app/Contents/Resources/app/bin/agy",
+                ]
+            )
+
+    extra_dirs: list[Path] = [
+        home / ".local/bin",
+        home / ".npm-global/bin",
+        home / ".volta/bin",
+        home / ".bun/bin",
+        home / ".cargo/bin",
+        home / ".asdf/shims",
+        home / ".local/share/pnpm",
+        home / "Library/pnpm",
         Path("/opt/homebrew/bin"),
         Path("/usr/local/bin"),
         Path("/usr/bin"),
     ]
+    # Node version managers (nvm, fnm) — pick newest installed version first
+    for pattern in (".nvm/versions/node/*/bin", ".fnm/node-versions/*/installation/bin"):
+        extra_dirs.extend(sorted(home.glob(pattern), reverse=True))
+
     for d in extra_dirs:
-        p = d / name
-        if p.exists() and os.access(p, os.X_OK):
-            return str(p)
+        candidates.append(d / name)
         if sys.platform == "win32":
             for ext in (".exe", ".cmd", ".bat"):
-                pw = d / (name + ext)
-                if pw.exists():
-                    return str(pw)
+                candidates.append(d / (name + ext))
+
+    for p in candidates:
+        try:
+            if p.is_file() and (sys.platform == "win32" or os.access(p, os.X_OK)):
+                return str(p)
+        except OSError:
+            continue
+
+    # Login-shell fallback (crucial under macOS launchd / systemd where ~/.zshrc PATH isn't loaded)
+    if sys.platform != "win32":
+        shells = ["/bin/zsh", "/bin/bash"] if sys.platform == "darwin" else ["/bin/bash", "/bin/zsh"]
+        for sh in shells:
+            if not os.path.exists(sh):
+                continue
+            try:
+                out = subprocess.check_output(
+                    [sh, "-lc", f"command -v {name}"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=2.5,
+                ).strip()
+                if out:
+                    first = out.splitlines()[-1].strip()
+                    if os.path.isfile(first) and os.access(first, os.X_OK):
+                        return first
+            except Exception:
+                continue
     return None
 
 
-def _clean_env() -> dict[str, str]:
+def _clean_env(bin_path: str | None = None) -> dict[str, str]:
     env = dict(os.environ)
+    home = Path.home()
     extra = [
-        str(Path.home() / ".local" / "bin"),
+        str(home / ".local/bin"),
         "/opt/homebrew/bin",
         "/usr/local/bin",
     ]
+    if bin_path:
+        extra.insert(0, str(Path(bin_path).resolve().parent))
+        extra.insert(0, str(Path(bin_path).parent))
+    for pattern in (".nvm/versions/node/*/bin", ".fnm/node-versions/*/installation/bin"):
+        for d in sorted(home.glob(pattern), reverse=True)[:1]:
+            extra.append(str(d))
     cur = env.get("PATH", "")
-    parts = [p for p in extra if p not in cur.split(os.pathsep)]
-    if parts:
-        env["PATH"] = os.pathsep.join(parts + ([cur] if cur else []))
+    cur_parts = cur.split(os.pathsep) if cur else []
+    merged: list[str] = []
+    for p in extra + cur_parts:
+        if p and p not in merged:
+            merged.append(p)
+    env["PATH"] = os.pathsep.join(merged)
     return env
 
 
@@ -200,7 +263,7 @@ class BackgroundAIRunner:
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(self.work_dir),
-                env=_clean_env(),
+                env=_clean_env(self.bin_path),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -303,7 +366,7 @@ class BackgroundAIRunner:
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(self.work_dir),
-                    env=_clean_env(),
+                    env=_clean_env(self.bin_path),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -378,7 +441,7 @@ class BackgroundAIRunner:
             res = subprocess.run(
                 cmd,
                 cwd=str(self.work_dir),
-                env=_clean_env(),
+                env=_clean_env(self.bin_path),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
