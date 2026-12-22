@@ -323,6 +323,74 @@ def _paste_windows(text: str, auto_enter: bool) -> None:
         user32.keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, 0)
 
 
+AI_APP_KEYWORDS = (
+    "antigravity",
+    "codex",
+    "claude",
+    "cursor",
+    "windsurf",
+    "code",
+    "zed",
+    "terminal",
+    "iterm",
+    "warp",
+    "ghostty",
+    "kitty",
+    "alacritty",
+    "wezterm",
+    "konsole",
+    "tilix",
+    "terminator",
+    "tmux",
+)
+
+
+def get_active_window_info() -> str:
+    """Return lowercase foreground app/window name for smart AI-status detection."""
+    try:
+        if IS_LINUX:
+            env = _get_x11_env()
+            win_id = subprocess.check_output(
+                ["xdotool", "getactivewindow"], env=env, stderr=subprocess.DEVNULL, timeout=1.0
+            ).decode(errors="ignore").strip()
+            if not win_id:
+                return ""
+            wcls = subprocess.check_output(
+                ["xdotool", "getwindowclassname", win_id], env=env, stderr=subprocess.DEVNULL, timeout=1.0
+            ).decode(errors="ignore").strip()
+            wname = subprocess.check_output(
+                ["xdotool", "getwindowname", win_id], env=env, stderr=subprocess.DEVNULL, timeout=1.0
+            ).decode(errors="ignore").strip()
+            return f"{wcls} {wname}".lower()
+        if IS_MAC:
+            app = subprocess.check_output(
+                ["osascript", "-e", 'tell application "System Events" to get name of first application process whose frontmost is true'],
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+            ).decode(errors="ignore").strip()
+            return app.lower()
+        if IS_WIN:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return ""
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, buf, 256)
+            return buf.value.lower()
+    except Exception:
+        return ""
+    return ""
+
+
+def is_ai_app_focused() -> bool:
+    info = get_active_window_info()
+    if not info:
+        return False
+    return any(k in info for k in AI_APP_KEYWORDS)
+
+
 def type_text_to_os(text: str, source_tag: str, auto_enter: bool, dry_run: bool = False) -> None:
     if not text:
         return

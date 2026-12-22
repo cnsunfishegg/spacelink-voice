@@ -56,7 +56,7 @@
 #define PKT_OTA_ACK          0x0C
 #define PKT_TARGET_NEXT      0x0D
 
-#define FW_VERSION_STR       "6.1"
+#define FW_VERSION_STR       "6.2"
 
 #define FLAG_AUTO_ENTER      0x01
 #define FLAG_REVIEW_MODE     0x02
@@ -2036,9 +2036,12 @@ static void refresh_ui(void) {
         s_result_until_ms = 0;
     }
 
-    // Auto-clear stale AI busy status after 180s safety timeout
-    if (s_ai_busy > 0 && (t - s_ai_last_update_ms) >= 180000) {
-        s_ai_busy = 0;
+    // Auto-clear tentative "Waiting for AI..." after 12s (non-AI apps), or confirmed AI busy after 180s
+    if (s_ai_busy > 0) {
+        int64_t busy_timeout = (s_ai_busy == 1 && strcmp(s_ai_detail, "Waiting for AI...") == 0) ? 12000 : 180000;
+        if ((t - s_ai_last_update_ms) >= busy_timeout) {
+            s_ai_busy = 0;
+        }
     }
 
     // Power-saving backlight sleep after 30s idle (disabled when plugged into USB, OTA, AI busy, or active)
@@ -2364,11 +2367,7 @@ void app_main(void) {
                     } else if (msg.ev == BSP_BTN_RELEASE && !s_ok_long_handled) {
                         send_confirm(1);
                         s_view = VIEW_VOICE;
-                        s_ai_busy = 1;
-                        s_ai_since_ms = now_ms();
-                        s_ai_last_update_ms = s_ai_since_ms;
-                        snprintf(s_ai_detail, sizeof(s_ai_detail), "Waiting for AI...");
-                        set_ui_state(UI_STATE_READY, "Waiting for AI...", 0);
+                        set_ui_state(UI_STATE_READY, "Sending...", 2000);
                     }
                 } else if (msg.btn == BSP_BTN_UP && msg.ev == BSP_BTN_RELEASE) {
                     send_confirm(0);
@@ -2471,8 +2470,14 @@ void app_main(void) {
                         static const char *MN[3] = {"Mode: Review first", "Mode: Direct paste", "Mode: Instant send"};
                         set_ui_state(UI_STATE_READY, MN[s_send_mode], 1500);
                     } else if (msg.ev == BSP_BTN_RELEASE && !s_up_long_handled) {
-                        if (s_recording) s_cancel_req = true;
-                        else toggle_tts_switch(false);
+                        if (s_recording) {
+                            s_cancel_req = true;
+                        } else if (s_ai_busy > 0) {
+                            s_ai_busy = 0;
+                            set_ui_state(UI_STATE_READY, "Ready", 1200);
+                        } else {
+                            toggle_tts_switch(false);
+                        }
                     }
                 }
             }

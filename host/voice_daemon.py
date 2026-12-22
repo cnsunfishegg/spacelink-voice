@@ -30,6 +30,7 @@ from platform_io import (
     find_device_port,
     get_active_wifi_profile,
     get_local_lan_ip,
+    is_ai_app_focused,
     notify_desktop,
     type_text_to_os as type_text_to_x11,
 )
@@ -131,6 +132,8 @@ class PageStore:
         self.ota_ack_ev = threading.Event()
         self.ota_ack_status: int = -1
         self.ota_ack_offset: int = 0
+        self.ai_activity_seq: int = 0
+        self._think_watchdog: threading.Timer | None = None
 
     def on_ota_ack(self, status: int, offset: int) -> None:
         self.ota_ack_status = status
@@ -140,6 +143,11 @@ class PageStore:
     def push_ai_status(self, state: str, detail: str = "") -> None:
         if self.ota_active:
             return
+        with self.lock:
+            self.ai_activity_seq += 1
+            if self._think_watchdog is not None:
+                self._think_watchdog.cancel()
+                self._think_watchdog = None
         tag, sender = self._active_sender()
         if sender is None:
             return
@@ -150,6 +158,33 @@ class PageStore:
             sender(f"SLV:AI:WORK:{clean or 'AI Working...'}")
         else:
             sender("SLV:AI:IDLE")
+
+    def notify_user_message_sent(self, send_line: Callable[[str], None], send_enter: bool) -> None:
+        """Only enter tentative THINK when an AI app is focused, with a 12s auto-clear watchdog."""
+        with self.lock:
+            if self._think_watchdog is not None:
+                self._think_watchdog.cancel()
+                self._think_watchdog = None
+            seq_snapshot = self.ai_activity_seq
+
+        if not send_enter or not is_ai_app_focused():
+            send_line("SLV:AI:IDLE")
+            return
+
+        send_line("SLV:AI:THINK:Waiting for AI...")
+
+        def _clear_if_stale() -> None:
+            with self.lock:
+                if self.ai_activity_seq != seq_snapshot or self.ota_active:
+                    return
+                self._think_watchdog = None
+            send_line("SLV:AI:IDLE")
+
+        t = threading.Timer(12.0, _clear_if_stale)
+        t.daemon = True
+        with self.lock:
+            self._think_watchdog = t
+        t.start()
 
     def set_tts_enabled(self, enabled: bool, big_buf: bool | None = None) -> None:
         with self.lock:
@@ -566,8 +601,7 @@ class SLVSession:
         try:
             type_text_to_x11(text, source_tag=self.source_tag, auto_enter=send_enter, dry_run=self.dry_run)
             self.send_line(f"SLV:OK:{len(text)}ch")
-            if send_enter:
-                self.send_line("SLV:AI:THINK:Waiting for AI...")
+            self.page_store.notify_user_message_sent(self.send_line, send_enter)
         except Exception as exc:
             print(f"[{self.source_tag}][ERR] Confirmed send failed: {exc}", flush=True)
             self.send_line("SLV:ERR:Send fail")
@@ -592,8 +626,7 @@ class SLVSession:
             else:
                 type_text_to_x11(text, source_tag=self.source_tag, auto_enter=auto_enter, dry_run=self.dry_run)
                 self.send_line(f"SLV:OK:{len(text)}ch")
-                if auto_enter:
-                    self.send_line("SLV:AI:THINK:Waiting for AI...")
+                self.page_store.notify_user_message_sent(self.send_line, auto_enter)
         except Exception as exc:
             print(f"[{self.source_tag}][ERR] Transcribe/dispatch failed: {exc}", flush=True)
             self.send_line("SLV:ERR:Host error")
