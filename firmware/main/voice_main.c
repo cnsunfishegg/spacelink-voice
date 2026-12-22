@@ -56,7 +56,7 @@
 #define PKT_OTA_ACK          0x0C
 #define PKT_TARGET_NEXT      0x0D
 
-#define FW_VERSION_STR       "6.2"
+#define FW_VERSION_STR       "6.3"
 
 #define FLAG_AUTO_ENTER      0x01
 #define FLAG_REVIEW_MODE     0x02
@@ -197,13 +197,21 @@ static char s_vps_host[64] = {0};
 static uint16_t s_vps_port = SLV_TCP_PORT;
 static char s_auth_token[48] = {0};
 
-// TTS u-law streaming ring buffer
+// TTS u-law streaming ring buffer (also reused as 1.024s async PCM uplink ring while recording!)
 static uint8_t s_tts_ring[TTS_RING_SIZE];
 static volatile uint32_t s_tts_head = 0;
 static volatile uint32_t s_tts_tail = 0;
 static volatile bool s_tts_active = false;
 static volatile bool s_tts_primed = false;
 static volatile bool s_tts_eos = false;
+
+static volatile uint32_t s_rec_head = 0;
+static volatile uint32_t s_rec_tail = 0;
+static volatile bool s_rec_tx_active = false;
+static volatile bool s_rec_capture_done = false;
+static volatile bool s_rec_tx_canceled = false;
+static volatile uint8_t s_rec_start_flags = 0;
+static volatile uint8_t s_rec_end_flags = 0;
 
 // Shared 2-bit page canvas
 static uint8_t s_reply_pix[REPLY_BUF_SIZE];
@@ -685,7 +693,7 @@ static void tcp_close_locked(void) {
 
 static bool tcp_write_frame(const uint8_t *frame, size_t total) {
     if (s_tcp_sock < 0) return false;
-    if (xSemaphoreTake(s_tcp_mtx, pdMS_TO_TICKS(60)) != pdTRUE) return false;
+    if (xSemaphoreTake(s_tcp_mtx, pdMS_TO_TICKS(500)) != pdTRUE) return false;
     if (s_tcp_sock < 0) {
         xSemaphoreGive(s_tcp_mtx);
         return false;
@@ -1068,18 +1076,20 @@ static void handle_host_line(const char *line, bool from_usb) {
         return;
     }
 
-    // TTS streaming commands
+    // TTS streaming commands (ignore while recording or flushing recording ring buffer!)
     if (strcmp(line, "SLV:A0") == 0) {
-        tts_reset();
-        if (s_tts_on && !s_recording) {
-            wake_screen();
-            s_tts_active = true;
-            if (s_wifi_got_ip) esp_wifi_set_ps(WIFI_PS_NONE);
+        if (!s_recording && !s_rec_tx_active) {
+            tts_reset();
+            if (s_tts_on) {
+                wake_screen();
+                s_tts_active = true;
+                if (s_wifi_got_ip) esp_wifi_set_ps(WIFI_PS_NONE);
+            }
         }
         return;
     }
     if (strncmp(line, "SLV:AC:", 7) == 0) {
-        if (s_tts_active && s_tts_on && !s_recording) {
+        if (s_tts_active && s_tts_on && !s_recording && !s_rec_tx_active) {
             decode_b64_stream(line + 7, tts_ring_push);
         }
         return;
@@ -1628,7 +1638,7 @@ static void wifi_link_task(void *arg) {
         }
 
         int64_t t = now_ms();
-        if (!s_recording && (t - last_hb) >= 2500) {
+        if (!s_recording && !s_rec_tx_active && (t - last_hb) >= 2500) {
             last_hb = t;
             int soc = s_batt_soc;
             uint8_t hb[2] = {
@@ -1648,17 +1658,76 @@ static void on_button(bsp_btn_t btn, bsp_btn_ev_t ev, void *user) {
     xQueueSend(s_btn_q, &msg, 0);
 }
 
+static void audio_tx_task(void *arg) {
+    (void)arg;
+    static uint8_t tx_pcm[CHUNK_BYTES];
+
+    for (;;) {
+        if (!s_rec_tx_active) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+
+        uint8_t start_payload[5];
+        start_payload[0] = s_rec_start_flags;
+        uint32_t sr = SAMPLE_RATE_HZ;
+        memcpy(start_payload + 1, &sr, 4);
+        transport_send_packet(PKT_START, start_payload, sizeof(start_payload), false, false);
+
+        uint32_t sent_frames = 0;
+        for (;;) {
+            if (s_rec_tx_canceled) {
+                s_rec_tail = s_rec_head;
+                transport_send_packet(PKT_CANCEL, NULL, 0, false, false);
+                break;
+            }
+            uint32_t avail = s_rec_head - s_rec_tail;
+            if (avail >= CHUNK_BYTES) {
+                uint32_t off = s_rec_tail & TTS_RING_MASK;
+                uint32_t first = TTS_RING_SIZE - off;
+                if (first >= CHUNK_BYTES) {
+                    memcpy(tx_pcm, &s_tts_ring[off], CHUNK_BYTES);
+                } else {
+                    memcpy(tx_pcm, &s_tts_ring[off], first);
+                    memcpy(tx_pcm + first, &s_tts_ring[0], CHUNK_BYTES - first);
+                }
+                __sync_synchronize();
+                s_rec_tail += CHUNK_BYTES;
+                transport_send_packet(PKT_AUDIO, tx_pcm, CHUNK_BYTES, false, false);
+                sent_frames++;
+                continue;
+            }
+            if (s_rec_capture_done) {
+                uint8_t end_payload[5];
+                end_payload[0] = s_rec_end_flags;
+                memcpy(end_payload + 1, &sent_frames, 4);
+                transport_send_packet(PKT_END, end_payload, sizeof(end_payload), false, false);
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+
+        s_rec_tx_active = false;
+        if (s_wifi_got_ip && !s_tts_active && !s_recording && !s_ota_active) {
+            esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        }
+    }
+}
+
 static void audio_task(void *arg) {
     (void)arg;
     static int16_t pcm[CHUNK_SAMPLES];
     bool rec_active = false;
-    uint32_t frame_count = 0;
 
     for (;;) {
         if (s_recording && !rec_active) {
+            // Wait briefly if previous recording's tail frames are still flushing over TCP
+            int64_t wait_until = now_ms() + 800;
+            while (s_rec_tx_active && now_ms() < wait_until) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+            }
             tts_reset();
             rec_active = true;
-            frame_count = 0;
             s_cancel_req = false;
             s_rec_start_ms = now_ms();
             s_view = VIEW_VOICE;
@@ -1671,11 +1740,13 @@ static void audio_task(void *arg) {
                 vTaskDelay(pdMS_TO_TICKS(30));
             }
 
-            uint8_t start_payload[5];
-            start_payload[0] = current_flags();
-            uint32_t sr = SAMPLE_RATE_HZ;
-            memcpy(start_payload + 1, &sr, 4);
-            transport_send_packet(PKT_START, start_payload, sizeof(start_payload), false, false);
+            s_rec_head = 0;
+            s_rec_tail = 0;
+            s_rec_capture_done = false;
+            s_rec_tx_canceled = false;
+            s_rec_start_flags = current_flags();
+            __sync_synchronize();
+            s_rec_tx_active = true;
         }
 
         if (rec_active) {
@@ -1687,17 +1758,15 @@ static void audio_task(void *arg) {
                 rec_active = false;
                 s_audio_level = 0;
 
-                if (s_wifi_got_ip && !s_tts_active) esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+                s_rec_tx_canceled = canceled;
+                s_rec_end_flags = current_flags();
+                __sync_synchronize();
+                s_rec_capture_done = true;
 
                 if (canceled) {
-                    transport_send_packet(PKT_CANCEL, NULL, 0, false, false);
                     set_ui_state(UI_STATE_READY, "Canceled", 1500);
                 } else {
-                    uint8_t end_payload[5];
-                    end_payload[0] = current_flags();
-                    memcpy(end_payload + 1, &frame_count, 4);
-                    transport_send_packet(PKT_END, end_payload, sizeof(end_payload), false, false);
-                    set_ui_state(UI_STATE_TRANSCRIBING, "Transcribing on PC...", 10000);
+                    set_ui_state(UI_STATE_TRANSCRIBING, "Transcribing on PC...", 12000);
                 }
                 continue;
             }
@@ -1727,15 +1796,27 @@ static void audio_task(void *arg) {
                 if (lvl < 0) lvl = 0;
                 s_audio_level = lvl;
 
-                transport_send_packet(PKT_AUDIO, (const uint8_t *)pcm, CHUNK_BYTES, false, false);
-                frame_count++;
+                // Lock-free push into 32KB ring buffer (<5us, NEVER blocks I2S DMA!)
+                uint32_t used = s_rec_head - s_rec_tail;
+                if (TTS_RING_SIZE - used >= CHUNK_BYTES) {
+                    uint32_t off = s_rec_head & TTS_RING_MASK;
+                    uint32_t first = TTS_RING_SIZE - off;
+                    if (first >= CHUNK_BYTES) {
+                        memcpy(&s_tts_ring[off], pcm, CHUNK_BYTES);
+                    } else {
+                        memcpy(&s_tts_ring[off], pcm, first);
+                        memcpy(&s_tts_ring[0], ((const uint8_t *)pcm) + first, CHUNK_BYTES - first);
+                    }
+                    __sync_synchronize();
+                    s_rec_head += CHUNK_BYTES;
+                }
             } else {
                 vTaskDelay(pdMS_TO_TICKS(10));
             }
             continue;
         }
 
-        if (s_tts_active && s_tts_on) {
+        if (s_tts_active && s_tts_on && !s_rec_tx_active) {
             uint32_t avail = tts_ring_avail();
             // Pre-buffer 320ms before starting speaker output so VPS/Wi-Fi jitter never causes stutters!
             if (!s_tts_primed) {
@@ -1813,7 +1894,7 @@ static void usb_rx_task(void *arg) {
         }
 
         int64_t t = now_ms();
-        if (!s_recording && (t - last_hb) >= 1500) {
+        if (!s_recording && !s_rec_tx_active && (t - last_hb) >= 1500) {
             last_hb = t;
             int soc = s_batt_soc;
             uint8_t hb[2] = {
@@ -1871,7 +1952,7 @@ static void build_ui(void) {
     lv_obj_t *title = lv_label_create(s_voice_cont);
     lv_obj_set_style_text_font(title, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(title, lv_color_hex(0x94A3B8), 0);
-    lv_label_set_text(title, "SPACELINK VOICE v6.1");
+    lv_label_set_text(title, "SPACELINK VOICE v" FW_VERSION_STR);
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 8);
 
     s_ring = lv_obj_create(s_voice_cont);
@@ -2320,7 +2401,8 @@ void app_main(void) {
 
     ESP_ERROR_CHECK(bsp_button_init(on_button, NULL));
 
-    xTaskCreate(audio_task, "voice_audio", 4096, NULL, 6, NULL);
+    xTaskCreate(audio_task, "voice_audio", 4096, NULL, 7, NULL);
+    xTaskCreate(audio_tx_task, "voice_audio_tx", 3584, NULL, 6, NULL);
     xTaskCreate(usb_rx_task, "voice_usb_rx", 4096, NULL, 5, NULL);
     xTaskCreate(wifi_link_task, "voice_wifi", 6144, NULL, 4, NULL);
 

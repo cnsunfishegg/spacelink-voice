@@ -244,8 +244,8 @@ class ASREngine:
                 samples,
                 language=None,  # Auto-detect Mandarin, English, or code-switching
                 task="transcribe",
-                beam_size=2,
-                best_of=2,
+                beam_size=3,
+                best_of=3,
                 temperature=0.0,
                 without_timestamps=True,
                 condition_on_previous_text=False,
