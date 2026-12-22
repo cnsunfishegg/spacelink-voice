@@ -26,6 +26,7 @@ import serial
 
 from agent_watcher import MultiAgentWatcher
 from asr_engine import ASREngine
+from bg_ai import BackgroundAIRunner
 from platform_io import (
     find_device_port,
     get_active_wifi_profile,
@@ -55,6 +56,7 @@ FLAG_AUTO_ENTER = 0x01
 FLAG_REVIEW_MODE = 0x02
 FLAG_TTS_ON = 0x04
 FLAG_BIG_TTS_BUF = 0x08
+FLAG_BG_AI = 0x10
 
 DEFAULT_TCP_PORT = 18765
 DEFAULT_UDP_PORT = 18766
@@ -123,8 +125,10 @@ class PageStore:
         self.tts_enabled = True
         self.big_tts_buf = False
         self.last_reply_md: str = ""
+        self.last_reply_ts: float = 0.0
         self.reply_pages: list[list[str]] = []
         self.draft_text: str = ""
+        self.draft_bg_ai: bool = False
         self.draft_pages: list[list[str]] = []
         self.usb_sender: Callable[[str], None] | None = None
         self.wifi_sender: Callable[[str], None] | None = None
@@ -245,21 +249,25 @@ class PageStore:
         print(f"[{label}->{tag}] Sent page {page_idx + 1}/{total} ({len(chunks)} chunks, kind={commit_kind})", flush=True)
         return True
 
-    def set_draft(self, text: str, sender: Callable[[str], None], tag: str) -> None:
+    def set_draft(self, text: str, sender: Callable[[str], None], tag: str, bg_ai: bool = False) -> None:
         self.tts.stop()
-        pages = render_reply_pages(f"【确认发送】\n\n{text}", font_size=18, max_pages=6)
+        header = "【发给后台 AI】" if bg_ai else "【确认发送】"
+        pages = render_reply_pages(f"{header}\n\n{text}", font_size=18, max_pages=6)
         with self.lock:
             self.draft_text = text
+            self.draft_bg_ai = bg_ai
             self.draft_pages = pages
-        notify_desktop("Spacelink 待审核 (按OK发送)", text)
+        notify_desktop("Spacelink 后台AI待审核 (按OK发送)" if bg_ai else "Spacelink 待审核 (按OK发送)", text)
         self.push_page(is_review=True, page_idx=0, commit_kind=2, sender_override=sender, tag_override=tag)
 
-    def pop_draft(self) -> str:
+    def pop_draft(self) -> tuple[str, bool]:
         with self.lock:
             text = self.draft_text
+            bg_ai = self.draft_bg_ai
             self.draft_text = ""
+            self.draft_bg_ai = False
             self.draft_pages = []
-            return text
+            return text, bg_ai
 
     def replay_tts(self, sender: Callable[[str], None], tag: str) -> None:
         with self.lock:
@@ -272,12 +280,25 @@ class PageStore:
     def update_reply(self, markdown_text: str) -> None:
         if self.ota_active:
             return
+        now = time.monotonic()
+        with self.lock:
+            if (
+                markdown_text.strip()
+                and markdown_text.strip() == self.last_reply_md.strip()
+                and (now - self.last_reply_ts) < 30.0
+            ):
+                return
+            self.last_reply_md = markdown_text
+            self.last_reply_ts = now
+            self.ai_activity_seq += 1
+            if self._think_watchdog is not None:
+                self._think_watchdog.cancel()
+                self._think_watchdog = None
         self.tts.stop()
         t0 = time.monotonic()
         pages = render_reply_pages(markdown_text, font_size=17, max_pages=12)
         dt = time.monotonic() - t0
         with self.lock:
-            self.last_reply_md = markdown_text
             self.reply_pages = pages
             speak_now = self.tts_enabled
             big_buf = self.big_tts_buf
@@ -404,6 +425,7 @@ class SLVSession:
         force_auto_enter: bool,
         dry_run: bool,
         save_wav: Path | None,
+        bg_ai: BackgroundAIRunner | None = None,
         expected_token: str = "",
     ) -> None:
         self.source_tag = source_tag
@@ -414,6 +436,7 @@ class SLVSession:
         self.force_auto_enter = force_auto_enter
         self.dry_run = dry_run
         self.save_wav = save_wav
+        self.bg_ai = bg_ai
         self.expected_token = expected_token
         self.authenticated = (source_tag == "USB") or (not expected_token)
         self.rx_buf = bytearray()
@@ -422,6 +445,7 @@ class SLVSession:
         self.sample_rate = 16000
         self.auto_enter = False
         self.review_mode = True
+        self.bg_ai_mode = False
 
     def feed(self, data: bytes) -> None:
         self.rx_buf.extend(data)
@@ -498,12 +522,16 @@ class SLVSession:
 
         if ptype == PKT_CONFIRM:
             action = payload[0] if len(payload) >= 1 else 0
-            draft = self.page_store.pop_draft()
+            draft, is_bg_ai = self.page_store.pop_draft()
             if action == 0:
                 print(f"[{self.source_tag}][REVIEW] Draft discarded", flush=True)
                 return
             if not draft:
                 self.send_line("SLV:ERR:No draft")
+                return
+            if is_bg_ai and self.bg_ai is not None:
+                print(f"[{self.source_tag}][BG-AI] Confirmed! Sending ({len(draft)}ch): {draft!r}", flush=True)
+                self.bg_ai.submit(draft, self.send_line, self.page_store, source_tag=self.source_tag)
                 return
             send_enter = (action == 1)
             print(f"[{self.source_tag}][REVIEW] Confirmed! Sending ({len(draft)}ch, enter={send_enter}): {draft!r}", flush=True)
@@ -520,6 +548,7 @@ class SLVSession:
             sr = struct.unpack_from("<I", payload, 1)[0] if len(payload) >= 5 else 16000
             self.auto_enter = bool(flags & FLAG_AUTO_ENTER) or self.force_auto_enter
             self.review_mode = bool(flags & FLAG_REVIEW_MODE)
+            self.bg_ai_mode = bool(flags & FLAG_BG_AI)
             self.page_store.set_tts_enabled(
                 bool(flags & FLAG_TTS_ON),
                 big_buf=bool(flags & FLAG_BIG_TTS_BUF),
@@ -528,7 +557,7 @@ class SLVSession:
             self.pcm_chunks = []
             self.recording = True
             print(
-                f"[{self.source_tag}] REC started (sr={self.sample_rate}, review={self.review_mode}, enter={self.auto_enter})",
+                f"[{self.source_tag}] REC started (sr={self.sample_rate}, review={self.review_mode}, enter={self.auto_enter}, bg_ai={self.bg_ai_mode})",
                 flush=True,
             )
             return
@@ -561,6 +590,7 @@ class SLVSession:
             expected_frames = struct.unpack_from("<I", payload, 1)[0] if len(payload) >= 5 else 0
             self.auto_enter = bool(flags & FLAG_AUTO_ENTER) or self.force_auto_enter
             self.review_mode = bool(flags & FLAG_REVIEW_MODE)
+            self.bg_ai_mode = bool(flags & FLAG_BG_AI)
             self.page_store.set_tts_enabled(
                 bool(flags & FLAG_TTS_ON),
                 big_buf=bool(flags & FLAG_BIG_TTS_BUF),
@@ -593,7 +623,7 @@ class SLVSession:
             self.send_line("SLV:ASR")
             threading.Thread(
                 target=self._transcribe_and_dispatch,
-                args=(pcm, self.sample_rate, self.review_mode, self.auto_enter),
+                args=(pcm, self.sample_rate, self.review_mode, self.auto_enter, self.bg_ai_mode),
                 daemon=True,
             ).start()
 
@@ -606,14 +636,16 @@ class SLVSession:
             print(f"[{self.source_tag}][ERR] Confirmed send failed: {exc}", flush=True)
             self.send_line("SLV:ERR:Send fail")
 
-    def _transcribe_and_dispatch(self, pcm: bytes, sample_rate: int, review_mode: bool, auto_enter: bool) -> None:
+    def _transcribe_and_dispatch(
+        self, pcm: bytes, sample_rate: int, review_mode: bool, auto_enter: bool, bg_ai_mode: bool = False
+    ) -> None:
         try:
             with self.asr_lock:
                 res = self.asr_engine.transcribe(pcm, sample_rate=sample_rate)
             text = res.text
             print(
                 f"[{self.source_tag}][ASR] ({res.elapsed_s:.2f}s, lang={res.lang}({res.lang_prob:.2f}), "
-                f"peak={res.raw_peak:.2f}->{res.norm_peak:.2f}, review={review_mode}) -> {text!r}",
+                f"peak={res.raw_peak:.2f}->{res.norm_peak:.2f}, review={review_mode}, bg_ai={bg_ai_mode}) -> {text!r}",
                 flush=True,
             )
 
@@ -622,7 +654,9 @@ class SLVSession:
                 return
 
             if review_mode:
-                self.page_store.set_draft(text, self.send_line, self.source_tag)
+                self.page_store.set_draft(text, self.send_line, self.source_tag, bg_ai=bg_ai_mode)
+            elif bg_ai_mode and self.bg_ai is not None:
+                self.bg_ai.submit(text, self.send_line, self.page_store, source_tag=self.source_tag)
             else:
                 type_text_to_x11(text, source_tag=self.source_tag, auto_enter=auto_enter, dry_run=self.dry_run)
                 self.send_line(f"SLV:OK:{len(text)}ch")
@@ -642,6 +676,7 @@ class DualModeVoiceDaemon:
         force_auto_enter: bool,
         dry_run: bool,
         save_wav: Path | None,
+        bg_ai_engine: str = "auto",
     ) -> None:
         self.asr_engine = asr_engine
         self.explicit_port = explicit_port
@@ -654,6 +689,7 @@ class DualModeVoiceDaemon:
         self.auth_token = load_auth_token()
         self.tts = TTSStreamer()
         self.page_store = PageStore(self.tts)
+        self.bg_ai = BackgroundAIRunner(preferred=bg_ai_engine)
         self.running = True
 
     def usb_loop(self) -> None:
@@ -690,6 +726,7 @@ class DualModeVoiceDaemon:
                     self.force_auto_enter,
                     self.dry_run,
                     self.save_wav,
+                    bg_ai=self.bg_ai,
                 )
                 print(f"[USB] Connected to {port}", flush=True)
                 send_usb("SLV:PING")
@@ -817,6 +854,7 @@ class DualModeVoiceDaemon:
             self.force_auto_enter,
             self.dry_run,
             self.save_wav,
+            bg_ai=self.bg_ai,
             expected_token=self.auth_token,
         )
         connected_at = time.monotonic()
@@ -1040,6 +1078,12 @@ def main() -> int:
     )
     parser.add_argument("--model-dir", type=Path, default=resolve_default_model_dir())
     parser.add_argument("--threads", type=int, default=6)
+    parser.add_argument(
+        "--bg-ai",
+        choices=("auto", "agy", "codex", "claude"),
+        default="auto",
+        help="Headless CLI engine for card AI BG mode (default: auto -> agy on Linux, codex on macOS)",
+    )
     parser.add_argument("--auto-enter", action="store_true", help="Always press Enter after pasting")
     parser.add_argument("--dry-run", action="store_true", help="Print text only, do not paste into X11")
     parser.add_argument(
@@ -1065,6 +1109,7 @@ def main() -> int:
         force_auto_enter=args.auto_enter,
         dry_run=args.dry_run,
         save_wav=args.save_wav,
+        bg_ai_engine=args.bg_ai,
     )
 
     def stop_handler(_sig, _frame):

@@ -56,16 +56,18 @@
 #define PKT_OTA_ACK          0x0C
 #define PKT_TARGET_NEXT      0x0D
 
-#define FW_VERSION_STR       "6.3"
+#define FW_VERSION_STR       "6.4"
 
 #define FLAG_AUTO_ENTER      0x01
 #define FLAG_REVIEW_MODE     0x02
 #define FLAG_TTS_ON          0x04
 #define FLAG_BIG_TTS_BUF     0x08
+#define FLAG_BG_AI           0x10
 
 #define MODE_REVIEW          0
 #define MODE_DIRECT          1
 #define MODE_INSTANT         2
+#define MODE_BG_AI           3
 
 #define SLV_TCP_PORT         18765
 #define SLV_UDP_DISC_PORT    18766
@@ -311,7 +313,8 @@ static bool wifi_host_linked(int64_t t) {
 static uint8_t current_flags(void) {
     uint8_t f = FLAG_BIG_TTS_BUF;
     if (s_send_mode == MODE_INSTANT) f |= FLAG_AUTO_ENTER;
-    if (s_send_mode == MODE_REVIEW) f |= FLAG_REVIEW_MODE;
+    if (s_send_mode == MODE_REVIEW || s_send_mode == MODE_BG_AI) f |= FLAG_REVIEW_MODE;
+    if (s_send_mode == MODE_BG_AI) f |= FLAG_BG_AI;
     if (s_tts_on) f |= FLAG_TTS_ON;
     return f;
 }
@@ -568,7 +571,7 @@ static void nvs_load_all(void) {
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
     uint8_t v = 0;
-    if (nvs_get_u8(h, "send_mode_v2", &v) == ESP_OK && v <= 2) s_send_mode = v;
+    if (nvs_get_u8(h, "send_mode_v2", &v) == ESP_OK && v <= 3) s_send_mode = v;
     if (nvs_get_u8(h, "tts_on", &v) == ESP_OK) s_tts_on = (v != 0);
     if (nvs_get_u8(h, "gain_lvl", &v) == ESP_OK && v <= 2) s_gain_level = v;
 
@@ -2314,6 +2317,10 @@ static void refresh_ui(void) {
             lv_label_set_text(s_lbl_mode, "INSTANT");
             lv_obj_set_style_text_color(s_lbl_mode, lv_color_hex(0x10B981), 0);
             lv_obj_set_style_border_color(s_pill_mode, lv_color_hex(0x10B981), 0);
+        } else if (s_send_mode == MODE_BG_AI) {
+            lv_label_set_text(s_lbl_mode, "AI BG");
+            lv_obj_set_style_text_color(s_lbl_mode, lv_color_hex(0xC084FC), 0);
+            lv_obj_set_style_border_color(s_pill_mode, lv_color_hex(0xA855F7), 0);
         } else {
             lv_label_set_text(s_lbl_mode, "DIRECT");
             lv_obj_set_style_text_color(s_lbl_mode, lv_color_hex(0x94A3B8), 0);
@@ -2547,9 +2554,9 @@ void app_main(void) {
                         s_view = VIEW_REPLY;
                     } else if (msg.ev == BSP_BTN_LONG && !s_recording) {
                         s_up_long_handled = true;
-                        s_send_mode = (uint8_t)((s_send_mode + 1) % 3);
+                        s_send_mode = (uint8_t)((s_send_mode + 1) % 4);
                         nvs_save_prefs();
-                        static const char *MN[3] = {"Mode: Review first", "Mode: Direct paste", "Mode: Instant send"};
+                        static const char *MN[4] = {"Mode: Review first", "Mode: Direct paste", "Mode: Instant send", "Mode: Background AI"};
                         set_ui_state(UI_STATE_READY, MN[s_send_mode], 1500);
                     } else if (msg.ev == BSP_BTN_RELEASE && !s_up_long_handled) {
                         if (s_recording) {
