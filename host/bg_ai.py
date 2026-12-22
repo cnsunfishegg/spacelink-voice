@@ -132,14 +132,26 @@ def _clean_env(bin_path: str | None = None) -> dict[str, str]:
 
 
 class BackgroundAIRunner:
-    def __init__(self, preferred: str = "auto", work_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        preferred: str = "auto",
+        work_dir: Path | None = None,
+        ephemeral: bool = True,
+    ) -> None:
         self.preferred = (preferred or os.environ.get("SPACELINK_BG_AI", "auto")).strip().lower()
         self.work_dir = work_dir or Path.home()
+        self.ephemeral = ephemeral
         self._run_lock = threading.Lock()
-        self._sessions: dict[str, str] = self._load_sessions()
+        self._sessions: dict[str, str] = {} if ephemeral else self._load_sessions()
+        if ephemeral:
+            try:
+                SESSION_STATE_FILE.unlink(missing_ok=True)
+            except Exception:
+                pass
         self.engine, self.bin_path = self._resolve_engine()
         print(
-            f"[BG-AI] Engine={self.engine or 'NONE'} ({self.bin_path or 'not found'}, cwd={self.work_dir})",
+            f"[BG-AI] Engine={self.engine or 'NONE'} ({self.bin_path or 'not found'}, "
+            f"cwd={self.work_dir}, ephemeral={self.ephemeral})",
             flush=True,
         )
 
@@ -244,7 +256,7 @@ class BackgroundAIRunner:
 
     def _run_agy(self, prompt: str, page_store: Any) -> str:
         assert self.bin_path is not None
-        conv_id = self._sessions.get("agy", "")
+        conv_id = "" if self.ephemeral else self._sessions.get("agy", "")
         for attempt in range(2):
             cmd = [
                 self.bin_path,
@@ -311,8 +323,20 @@ class BackgroundAIRunner:
             rc = proc.wait(timeout=185)
             stderr_txt = proc.stderr.read().strip() if proc.stderr else ""
             if got_conv_id:
-                self._sessions["agy"] = got_conv_id
-                self._save_sessions()
+                if self.ephemeral:
+                    # Delete the one-shot background conversation right after reading its reply
+                    try:
+                        subprocess.Popen(
+                            [self.bin_path, "conversations", "clean", "-y", got_conv_id],
+                            env=_clean_env(self.bin_path),
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                    except Exception:
+                        pass
+                else:
+                    self._sessions["agy"] = got_conv_id
+                    self._save_sessions()
 
             if rc == 0 and (final_text or last_delta):
                 return final_text or last_delta
@@ -334,7 +358,7 @@ class BackgroundAIRunner:
 
     def _run_codex(self, prompt: str, page_store: Any) -> str:
         assert self.bin_path is not None
-        sess_id = self._sessions.get("codex", "")
+        sess_id = "" if self.ephemeral else self._sessions.get("codex", "")
         for attempt in range(2):
             with tempfile.NamedTemporaryFile(prefix="slv_codex_", suffix=".txt", delete=False) as tf:
                 out_path = Path(tf.name)
@@ -361,8 +385,10 @@ class BackgroundAIRunner:
                         "--json",
                         "-o",
                         str(out_path),
-                        prompt,
                     ]
+                    if self.ephemeral:
+                        cmd.append("--ephemeral")
+                    cmd.append(prompt)
 
                 proc = subprocess.Popen(
                     cmd,
@@ -407,7 +433,7 @@ class BackgroundAIRunner:
                 if out_path.exists():
                     file_msg = out_path.read_text(encoding="utf-8", errors="replace").strip()
 
-                if got_tid:
+                if got_tid and not self.ephemeral:
                     self._sessions["codex"] = got_tid
                     self._save_sessions()
 
@@ -433,10 +459,12 @@ class BackgroundAIRunner:
 
     def _run_claude(self, prompt: str, page_store: Any) -> str:
         assert self.bin_path is not None
-        sess_id = self._sessions.get("claude", "")
+        sess_id = "" if self.ephemeral else self._sessions.get("claude", "")
         for attempt in range(2):
             cmd = [self.bin_path, "-p", prompt, "--output-format", "json"]
-            if sess_id and attempt == 0:
+            if self.ephemeral:
+                cmd.append("--no-session-persistence")
+            elif sess_id and attempt == 0:
                 cmd.extend(["--resume", sess_id])
             page_store.push_ai_status("WORK", "BG Claude running...")
             res = subprocess.run(
@@ -454,7 +482,7 @@ class BackgroundAIRunner:
                 try:
                     obj = json.loads(res.stdout)
                     sid = obj.get("session_id")
-                    if isinstance(sid, str) and sid:
+                    if isinstance(sid, str) and sid and not self.ephemeral:
                         self._sessions["claude"] = sid
                         self._save_sessions()
                     txt = obj.get("result")
