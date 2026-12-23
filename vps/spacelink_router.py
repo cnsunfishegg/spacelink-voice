@@ -85,20 +85,36 @@ async def read_first_auth_frame(reader: asyncio.StreamReader, expected_token: by
     return None
 
 
-async def probe_online_backends() -> list[tuple[str, str, int]]:
-    online: list[tuple[str, str, int]] = []
-    for name, host, port in DEFAULT_BACKENDS:
-        try:
-            r, w = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=0.4)
-            w.close()
+async def _probe_single_backend(
+    name: str, host: str, port: int, auth_frame: bytes
+) -> tuple[str, str, int] | None:
+    """Verify not just an open SSH tunnel port, but a live voice_daemon answering SLV:PING."""
+    w: asyncio.StreamWriter | None = None
+    try:
+        r, w = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=0.6)
+        w.write(auth_frame)
+        await w.drain()
+        data = await asyncio.wait_for(r.read(256), timeout=1.5)
+        if b"SLV:PING" in data:
+            return (name, host, port)
+        return None
+    except Exception:
+        return None
+    finally:
+        if w is not None:
             try:
+                w.close()
                 await w.wait_closed()
             except Exception:
                 pass
-            online.append((name, host, port))
-        except Exception:
-            pass
-    return online
+
+
+async def probe_online_backends(auth_frame: bytes) -> list[tuple[str, str, int]]:
+    results = await asyncio.gather(
+        *(_probe_single_backend(n, h, p, auth_frame) for n, h, p in DEFAULT_BACKENDS),
+        return_exceptions=False,
+    )
+    return [x for x in results if x is not None]
 
 
 class CardRouterSession:
@@ -150,7 +166,11 @@ class CardRouterSession:
         was_cancelled = False
         try:
             while not self.closed:
-                data = await br.read(4096)
+                try:
+                    data = await asyncio.wait_for(br.read(4096), timeout=15.0)
+                except asyncio.TimeoutError:
+                    print(f"[ROUTER] Backend {name} silent/frozen >15s for {self.peer}, failing over", flush=True)
+                    break
                 if not data:
                     print(f"[ROUTER] Backend {name} closed connection for {self.peer}", flush=True)
                     break
@@ -163,7 +183,7 @@ class CardRouterSession:
             print(f"[ROUTER] Backend {name} -> card error: {exc}", flush=True)
         finally:
             if not was_cancelled and not self.closed and self.cur_target == name:
-                # Unexpected backend drop: attempt automatic failover after brief backoff
+                # Unexpected backend drop or freeze: attempt automatic failover after brief backoff
                 asyncio.create_task(self._failover_after_drop(name))
 
     async def _failover_after_drop(self, dropped_name: str) -> None:
@@ -177,43 +197,63 @@ class CardRouterSession:
 
     async def _connect_backend_locked(self, prefer_next: bool = False) -> bool:
         await self._close_backend()
-        online = await probe_online_backends()
+        online = await probe_online_backends(self.auth_frame)
         if not online:
             self.cur_target = ""
             await self.send_card_line("SLV:TGT:NONE:0")
-            print(f"[ROUTER] No online backend computers for {self.peer}", flush=True)
+            print(f"[ROUTER] No live backend computers for {self.peer}", flush=True)
             return False
 
         names = [x[0] for x in online]
         if prefer_next and self.cur_target in names:
             idx = (names.index(self.cur_target) + 1) % len(online)
-            chosen = online[idx]
+            ordered = online[idx:] + online[:idx]
         else:
             pref = self.cur_target or load_preferred_target()
-            chosen = next((x for x in online if x[0] == pref), online[0])
+            pref_idx = next((i for i, x in enumerate(online) if x[0] == pref), 0)
+            ordered = online[pref_idx:] + online[:pref_idx]
 
-        name, host, port = chosen
-        try:
-            br, bw = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=3.0)
-            sock = bw.get_extra_info("socket")
-            if sock is not None:
-                import socket as _s
-                sock.setsockopt(_s.IPPROTO_TCP, _s.TCP_NODELAY, 1)
-            # Replay verified PKT_AUTH as first frame so backend authenticates cleanly!
-            bw.write(self.auth_frame)
-            await bw.drain()
-        except Exception as exc:
-            print(f"[ROUTER] Failed connecting backend {name} ({host}:{port}): {exc}", flush=True)
-            return False
+        for name, host, port in ordered:
+            bw: asyncio.StreamWriter | None = None
+            try:
+                br, bw = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=2.0)
+                sock = bw.get_extra_info("socket")
+                if sock is not None:
+                    import socket as _s
+                    sock.setsockopt(_s.IPPROTO_TCP, _s.TCP_NODELAY, 1)
+                # Replay verified PKT_AUTH and confirm live SLV:PING before committing!
+                bw.write(self.auth_frame)
+                await bw.drain()
+                first_data = await asyncio.wait_for(br.read(512), timeout=2.0)
+                if not first_data:
+                    raise RuntimeError("empty response after auth")
+            except Exception as exc:
+                print(f"[ROUTER] Backend {name} ({host}:{port}) unhealthy: {exc}", flush=True)
+                if bw is not None:
+                    try:
+                        bw.close()
+                        await bw.wait_closed()
+                    except Exception:
+                        pass
+                continue
 
-        self.be_r = br
-        self.be_w = bw
-        self.cur_target = name
-        save_preferred_target(name)
-        print(f"[ROUTER] {self.peer} -> {name} ({host}:{port}) [online={','.join(names)}]", flush=True)
-        await self.send_card_line(f"SLV:TGT:{name}:{len(online)}")
-        self.be_task = asyncio.create_task(self._backend_to_card_loop(name, br))
-        return True
+            self.be_r = br
+            self.be_w = bw
+            self.cur_target = name
+            save_preferred_target(name)
+            print(f"[ROUTER] {self.peer} -> {name} ({host}:{port}) [online={','.join(names)}]", flush=True)
+            await self.send_card_line(f"SLV:TGT:{name}:{len(online)}")
+            try:
+                self.card_w.write(first_data)
+                await self.card_w.drain()
+            except Exception:
+                pass
+            self.be_task = asyncio.create_task(self._backend_to_card_loop(name, br))
+            return True
+
+        self.cur_target = ""
+        await self.send_card_line("SLV:TGT:NONE:0")
+        return False
 
     async def run(self) -> None:
         await self.connect_backend(prefer_next=False)
