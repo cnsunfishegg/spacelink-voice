@@ -29,6 +29,9 @@ DEFAULT_BACKENDS = [
     ("LNX", "127.0.0.1", 18802),
     ("WIN", "127.0.0.1", 18803),
 ]
+# Primary computers always included in manual Long-DOWN rotation even when sleeping;
+# WIN is automatically included whenever its tunnel is online.
+PRIMARY_TARGETS = ("MAC", "LNX")
 
 LISTEN_HOST = os.environ.get("SLV_ROUTER_HOST", "0.0.0.0")
 LISTEN_PORT = int(os.environ.get("SLV_ROUTER_PORT", "18765"))
@@ -132,8 +135,12 @@ class CardRouterSession:
         self.be_r: asyncio.StreamReader | None = None
         self.be_w: asyncio.StreamWriter | None = None
         self.be_task: asyncio.Task | None = None
+        self.standby_task: asyncio.Task | None = None
         self.switch_lock = asyncio.Lock()
-        self.cur_target: str = ""
+        self.cur_target: str = load_preferred_target()
+        if not any(n == self.cur_target for n, _, _ in DEFAULT_BACKENDS):
+            self.cur_target = DEFAULT_BACKENDS[0][0]
+        self.target_online: bool = False
         self.closed = False
 
     async def send_card_line(self, line: str) -> None:
@@ -145,7 +152,17 @@ class CardRouterSession:
         except Exception:
             pass
 
+    async def _stop_standby(self) -> None:
+        if self.standby_task:
+            self.standby_task.cancel()
+            try:
+                await self.standby_task
+            except BaseException:
+                pass
+            self.standby_task = None
+
     async def _close_backend(self) -> None:
+        await self._stop_standby()
         if self.be_task:
             self.be_task.cancel()
             try:
@@ -161,6 +178,7 @@ class CardRouterSession:
                 pass
             self.be_w = None
         self.be_r = None
+        self.target_online = False
 
     async def _backend_to_card_loop(self, name: str, br: asyncio.StreamReader) -> None:
         was_cancelled = False
@@ -169,7 +187,7 @@ class CardRouterSession:
                 try:
                     data = await asyncio.wait_for(br.read(4096), timeout=15.0)
                 except asyncio.TimeoutError:
-                    print(f"[ROUTER] Backend {name} silent/frozen >15s for {self.peer}, failing over", flush=True)
+                    print(f"[ROUTER] Backend {name} silent/sleeping >15s for {self.peer}", flush=True)
                     break
                 if not data:
                     print(f"[ROUTER] Backend {name} closed connection for {self.peer}", flush=True)
@@ -183,13 +201,44 @@ class CardRouterSession:
             print(f"[ROUTER] Backend {name} -> card error: {exc}", flush=True)
         finally:
             if not was_cancelled and not self.closed and self.cur_target == name:
-                # Unexpected backend drop or freeze: attempt automatic failover after brief backoff
-                asyncio.create_task(self._failover_after_drop(name))
+                # Never auto-switch to another computer! Show sleeping/offline state & wait for THIS PC to wake.
+                asyncio.create_task(self._mark_target_sleeping(name))
 
-    async def _failover_after_drop(self, dropped_name: str) -> None:
-        await asyncio.sleep(0.5)
-        if not self.closed and self.cur_target == dropped_name:
-            await self.connect_backend(prefer_next=True)
+    async def _mark_target_sleeping(self, name: str) -> None:
+        async with self.switch_lock:
+            if self.closed or self.cur_target != name:
+                return
+            await self._close_backend()
+            await self._enter_sleeping_state_locked(name)
+
+    async def _enter_sleeping_state_locked(self, name: str) -> None:
+        self.target_online = False
+        print(f"[ROUTER] {self.peer} target {name} is SLEEPING/OFFLINE (staying on {name}, no auto-switch)", flush=True)
+        # Keep top-left clearly showing VPS:<NAME>-OFF and show red sleeping hint on screen
+        await self.send_card_line(f"SLV:TGT:{name}-OFF:1")
+        await self.send_card_line(f"SLV:ERR:{name} sleeping (Hold DN)")
+        self.standby_task = asyncio.create_task(self._standby_watch_loop(name))
+
+    async def _standby_watch_loop(self, name: str) -> None:
+        """Keep card VPS link alive while target PC sleeps, and auto-reconnect ONLY when THIS same PC wakes."""
+        entry = next((x for x in DEFAULT_BACKENDS if x[0] == name), None)
+        if entry is None:
+            return
+        _, host, port = entry
+        tick = 0
+        try:
+            while not self.closed and self.cur_target == name and not self.target_online:
+                await self.send_card_line("SLV:PING")
+                await asyncio.sleep(2.5)
+                tick += 1
+                if tick % 2 == 0:
+                    alive = await _probe_single_backend(name, host, port, self.auth_frame)
+                    if alive is not None and not self.closed and self.cur_target == name:
+                        print(f"[ROUTER] {name} woke up! Reconnecting {self.peer} -> {name}", flush=True)
+                        asyncio.create_task(self.connect_backend(prefer_next=False))
+                        return
+        except asyncio.CancelledError:
+            return
 
     async def connect_backend(self, prefer_next: bool = False) -> bool:
         async with self.switch_lock:
@@ -197,63 +246,70 @@ class CardRouterSession:
 
     async def _connect_backend_locked(self, prefer_next: bool = False) -> bool:
         await self._close_backend()
-        online = await probe_online_backends(self.auth_frame)
-        if not online:
-            self.cur_target = ""
-            await self.send_card_line("SLV:TGT:NONE:0")
-            print(f"[ROUTER] No live backend computers for {self.peer}", flush=True)
+
+        # Build manual rotation list: MAC, LNX, plus any other listening PC (e.g. WIN)
+        cycle_names = list(PRIMARY_TARGETS)
+        for n, h, p in DEFAULT_BACKENDS:
+            if n not in cycle_names:
+                try:
+                    _, tw = await asyncio.wait_for(asyncio.open_connection(h, p), timeout=0.15)
+                    tw.close()
+                    cycle_names.append(n)
+                except Exception:
+                    pass
+        if self.cur_target not in cycle_names:
+            cycle_names.append(self.cur_target)
+
+        if prefer_next:
+            idx = (cycle_names.index(self.cur_target) + 1) % len(cycle_names)
+            target_name = cycle_names[idx]
+        else:
+            target_name = self.cur_target
+
+        self.cur_target = target_name
+        save_preferred_target(target_name)
+
+        entry = next((x for x in DEFAULT_BACKENDS if x[0] == target_name), None)
+        if entry is None:
+            await self._enter_sleeping_state_locked(target_name)
             return False
 
-        names = [x[0] for x in online]
-        if prefer_next and self.cur_target in names:
-            idx = (names.index(self.cur_target) + 1) % len(online)
-            ordered = online[idx:] + online[:idx]
-        else:
-            pref = self.cur_target or load_preferred_target()
-            pref_idx = next((i for i, x in enumerate(online) if x[0] == pref), 0)
-            ordered = online[pref_idx:] + online[:pref_idx]
+        name, host, port = entry
+        bw: asyncio.StreamWriter | None = None
+        try:
+            br, bw = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=1.5)
+            sock = bw.get_extra_info("socket")
+            if sock is not None:
+                import socket as _s
+                sock.setsockopt(_s.IPPROTO_TCP, _s.TCP_NODELAY, 1)
+            bw.write(self.auth_frame)
+            await bw.drain()
+            first_data = await asyncio.wait_for(br.read(512), timeout=1.8)
+            if not first_data or b"SLV:PING" not in first_data:
+                raise RuntimeError("no SLV:PING after auth")
+        except Exception as exc:
+            print(f"[ROUTER] Target {name} ({host}:{port}) sleeping/unavailable: {exc}", flush=True)
+            if bw is not None:
+                try:
+                    bw.close()
+                    await bw.wait_closed()
+                except Exception:
+                    pass
+            await self._enter_sleeping_state_locked(target_name)
+            return False
 
-        for name, host, port in ordered:
-            bw: asyncio.StreamWriter | None = None
-            try:
-                br, bw = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=2.0)
-                sock = bw.get_extra_info("socket")
-                if sock is not None:
-                    import socket as _s
-                    sock.setsockopt(_s.IPPROTO_TCP, _s.TCP_NODELAY, 1)
-                # Replay verified PKT_AUTH and confirm live SLV:PING before committing!
-                bw.write(self.auth_frame)
-                await bw.drain()
-                first_data = await asyncio.wait_for(br.read(512), timeout=2.0)
-                if not first_data:
-                    raise RuntimeError("empty response after auth")
-            except Exception as exc:
-                print(f"[ROUTER] Backend {name} ({host}:{port}) unhealthy: {exc}", flush=True)
-                if bw is not None:
-                    try:
-                        bw.close()
-                        await bw.wait_closed()
-                    except Exception:
-                        pass
-                continue
-
-            self.be_r = br
-            self.be_w = bw
-            self.cur_target = name
-            save_preferred_target(name)
-            print(f"[ROUTER] {self.peer} -> {name} ({host}:{port}) [online={','.join(names)}]", flush=True)
-            await self.send_card_line(f"SLV:TGT:{name}:{len(online)}")
-            try:
-                self.card_w.write(first_data)
-                await self.card_w.drain()
-            except Exception:
-                pass
-            self.be_task = asyncio.create_task(self._backend_to_card_loop(name, br))
-            return True
-
-        self.cur_target = ""
-        await self.send_card_line("SLV:TGT:NONE:0")
-        return False
+        self.be_r = br
+        self.be_w = bw
+        self.target_online = True
+        print(f"[ROUTER] {self.peer} -> {name} ({host}:{port}) [targets={','.join(cycle_names)}]", flush=True)
+        await self.send_card_line(f"SLV:TGT:{name}:{len(cycle_names)}")
+        try:
+            self.card_w.write(first_data)
+            await self.card_w.drain()
+        except Exception:
+            pass
+        self.be_task = asyncio.create_task(self._backend_to_card_loop(name, br))
+        return True
 
     async def run(self) -> None:
         await self.connect_backend(prefer_next=False)
@@ -292,18 +348,18 @@ class CardRouterSession:
                         continue
 
                     if ptype == PKT_TARGET_NEXT:
-                        print(f"[ROUTER] {self.peer} requested target switch!", flush=True)
+                        print(f"[ROUTER] {self.peer} requested manual target switch!", flush=True)
                         await self.connect_backend(prefer_next=True)
                         continue
 
-                    if self.be_w is None:
-                        await self.connect_backend(prefer_next=False)
-                    if self.be_w is not None:
+                    if self.be_w is not None and self.target_online:
                         try:
                             self.be_w.write(frame)
                             await self.be_w.drain()
                         except Exception:
-                            await self.connect_backend(prefer_next=True)
+                            asyncio.create_task(self._mark_target_sleeping(self.cur_target))
+                    elif ptype in (0x03, 0x07):  # PKT_END or PKT_CONFIRM while target PC is sleeping
+                        await self.send_card_line(f"SLV:ERR:{self.cur_target} sleeping (Hold DN)")
         except Exception as exc:
             print(f"[ROUTER] Card {self.peer} error: {exc}", flush=True)
         finally:
