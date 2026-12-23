@@ -138,6 +138,10 @@ class PageStore:
         self.ota_ack_offset: int = 0
         self.ai_activity_seq: int = 0
         self._think_watchdog: threading.Timer | None = None
+        # Only forward watcher AI status/replies to card when the turn started FROM the card!
+        self.card_turn_armed_until: float = 0.0
+        self.card_turn_active: bool = False
+        self.card_turn_got_reply: bool = False
 
     def on_ota_ack(self, status: int, offset: int) -> None:
         self.ota_ack_status = status
@@ -164,7 +168,7 @@ class PageStore:
             sender("SLV:AI:IDLE")
 
     def notify_user_message_sent(self, send_line: Callable[[str], None], send_enter: bool) -> None:
-        """Only enter tentative THINK when an AI app is focused, with a 12s auto-clear watchdog."""
+        """Only arm card reply tracking & tentative THINK when the card sends to an AI app."""
         with self.lock:
             if self._think_watchdog is not None:
                 self._think_watchdog.cancel()
@@ -172,9 +176,17 @@ class PageStore:
             seq_snapshot = self.ai_activity_seq
 
         if not send_enter or not is_ai_app_focused():
+            with self.lock:
+                self.card_turn_armed_until = 0.0
+                self.card_turn_active = False
+                self.card_turn_got_reply = False
             send_line("SLV:AI:IDLE")
             return
 
+        with self.lock:
+            self.card_turn_armed_until = time.monotonic() + 15.0
+            self.card_turn_active = False
+            self.card_turn_got_reply = False
         send_line("SLV:AI:THINK:Waiting for AI...")
 
         def _clear_if_stale() -> None:
@@ -182,6 +194,8 @@ class PageStore:
                 if self.ai_activity_seq != seq_snapshot or self.ota_active:
                     return
                 self._think_watchdog = None
+                if not self.card_turn_active:
+                    self.card_turn_armed_until = 0.0
             send_line("SLV:AI:IDLE")
 
         t = threading.Timer(12.0, _clear_if_stale)
@@ -189,6 +203,42 @@ class PageStore:
         with self.lock:
             self._think_watchdog = t
         t.start()
+
+    def handle_watcher_events(
+        self,
+        new_replies: list[tuple[str, str]],
+        status_push: tuple[str, str] | None,
+    ) -> None:
+        """Forward MultiAgentWatcher events ONLY if a card-initiated AI turn is armed/active."""
+        now = time.monotonic()
+        with self.lock:
+            allowed = self.card_turn_active or (now <= self.card_turn_armed_until)
+            if not allowed:
+                return
+            if status_push is not None:
+                st = status_push[0]
+                if st in ("THINK", "WORK"):
+                    self.card_turn_active = True
+                    self.card_turn_armed_until = max(self.card_turn_armed_until, now + 180.0)
+            if new_replies:
+                self.card_turn_got_reply = True
+                # Keep brief grace for multi-part final replies, then auto-disarm
+                self.card_turn_armed_until = max(self.card_turn_armed_until, now + 4.0)
+            should_disarm = (
+                status_push is not None
+                and status_push[0] == "IDLE"
+                and self.card_turn_got_reply
+            )
+            if should_disarm:
+                self.card_turn_active = False
+                self.card_turn_armed_until = 0.0
+                self.card_turn_got_reply = False
+
+        if status_push is not None:
+            self.push_ai_status(status_push[0], status_push[1])
+        for kind, text in new_replies:
+            print(f"[WATCH][{kind}] Card-triggered reply ({len(text)} chars)", flush=True)
+            self.update_reply(text)
 
     def set_tts_enabled(self, enabled: bool, big_buf: bool | None = None) -> None:
         with self.lock:
@@ -1043,11 +1093,8 @@ class DualModeVoiceDaemon:
         while self.running:
             try:
                 new_replies, status_push = watcher.poll()
-                if status_push is not None:
-                    self.page_store.push_ai_status(status_push[0], status_push[1])
-                for kind, text in new_replies:
-                    print(f"[WATCH][{kind}] New reply ({len(text)} chars)", flush=True)
-                    self.page_store.update_reply(text)
+                if new_replies or status_push is not None:
+                    self.page_store.handle_watcher_events(new_replies, status_push)
             except Exception as exc:
                 print(f"[WATCH] Error: {exc}", flush=True)
             time.sleep(0.45)
