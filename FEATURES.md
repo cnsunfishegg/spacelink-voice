@@ -17,8 +17,8 @@
 1. **三模无缝传输 + VPS 多电脑实时路由切换（`vps/spacelink_router.py`）**
    - 协议采用 `SLV1` 二进制帧 + `CRC16-CCITT` 校验（音频上行）与 UTF-8 文本指令流（状态/页面/TTS/OTA 下行）。
    - 支持 **USB 直连 / 公网 VPS 多机路由 / 局域网 UDP 自动发现**；配置 VPS 后默认优先走 VPS 路由，随时随地跨网直控多台电脑，离线时自动回退局域网直连。
-   - **一卡多控（v6.1 新增）**：VPS 侧运行轻量 `asyncio` 路由器（监听 `18765`），多台电脑（如 MacBook `MAC:18801`、学校 Linux `LNX:18802`、Windows `WIN:18803`）同时保持 SSH 反向隧道在线。
-   - **设备端一键切机（绝不误串台）**：在主界面 **长按右侧中键（`DOWN`）** 发送 `PKT_TARGET_NEXT (0x0D)` 手动切换目标电脑，顶部状态栏实时显示 **`VPS:MAC` / `VPS:LNX` / `VPS:WIN`**；若目标电脑休眠或离线，路由器绝不偷偷切到别的电脑，而是明确显示 **`VPS:MAC-OFF`** 与红字 **`MAC sleeping (Hold DN)`**，并在原机唤醒后 5 秒自动恢复连接。
+   - **多用户严格隔离 + 一卡多控（`users.json` + `vps/manage_users.py`）**：支持多人共用一台 VPS 而**互不可见、互不串台**——路由器通过 `/opt/spacelink-router/users.json` 为每人分配独立的 32 位 `auth_token` 与专属后端端口池（启动校验禁止不同用户复用 token 或端口），首帧 `PKT_AUTH` 恒定时间匹配后将卡片严格锁定在**本人名下的电脑**，并向后端重放认证帧由目标机 `voice_daemon.py` 二次鉴权（双层纵深隔离）；同时支持 `SIGHUP` 热重载配置与踢出吊销会话，且完全向下兼容旧版单人 `auth_token` 模式与现有 v6.4 固件。
+   - **设备端一键切机（绝不误串台）**：在主界面 **长按右侧中键（`DOWN`）** 发送 `PKT_TARGET_NEXT (0x0D)` 仅在**本人名下**的目标电脑间手动切换（单机用户保持锁定本机），顶部状态栏实时显示 **`VPS:MAC` / `VPS:LNX` / `VPS:WIN`**；若目标电脑休眠或离线，路由器绝不偷偷切到别的电脑，而是明确显示 **`VPS:MAC-OFF`** 与红字提示，并在原机唤醒后 5 秒自动恢复连接。
    - **高延迟跨境 0 丢帧音频流（v6.3）**：固件 lwIP TCP 收发窗口扩大至 **16 KB**，并将 I2S 采集与网络发送拆分为双线程异步架构（零额外内存复用 32 KB / 1.024 秒环形缓冲），跨境 VPS 录音实现 **100% 满帧 0 丢包**，无线 OTA 速度同步翻倍（~23 KB/s）。
    - 所有 TCP / VPS 连接强制校验 **32 位随机 `auth_token`**（`PKT_AUTH` + `hmac.compare_digest`），路由器验权通过后自动向目标后端重放认证帧。
 
@@ -26,8 +26,9 @@
    - 3 组普通/开放/热点 Wi-Fi 槽（家庭、手机热点、自动同步槽）+ 1 组 **WPA2-Enterprise 802.1X** 槽（支持 `EAP-TTLS + MSCHAPv2`、`PEAP`、`EAP-TTLS + PAP`，已实测连通高校 `eduroam`）。
    - 自动执行 2.4 GHz 主动扫描并优先连接信号最强的已存网络，带重连退避与断线原因诊断（`SLV:NET?`）。
 
-3. **插线即共享 Wi-Fi（Plug-to-Share）**
+3. **插线即共享 Wi-Fi（Plug-to-Share）与防误覆写 Token 保护**
    - 卡片插上已运行后台的 Linux / Windows 电脑 USB 后，1 秒内自动把电脑当前连着的 Wi-Fi（含 `eduroam` 802.1X 或普通热点）同步进卡片 NVS（仅在内存传输，绝不打印或落盘密码）。
+   - 为防止多人环境下借用他人电脑 USB 充电时意外覆写个人密钥，后台默认**不再**自动推送 `SLV:AUTH:`（需使用 `host/provision_remote.py` 显式配对，或手动传入 `--sync-auth-usb`）。
    - 联网成功后左上角变为绿色 **`USB+WIFI`**，拔线即可无缝保持 Wi-Fi 在线。
 
 4. **内置手机配网模式（SoftAP + Captive Portal）**

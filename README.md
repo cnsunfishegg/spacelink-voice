@@ -17,7 +17,7 @@ Turn your **FoloToy AI Passport / Spacelink (ESP32-C3, 8 MB Flash, no PSRAM)** i
   - **`DIRECT`** (gray): instant voice-to-cursor paste without pressing Enter.
   - **`INSTANT`** (green): instant paste + Enter.
   - **`AI BG`** (purple): **Headless Background AI** — talk directly to `agy` / `codex` / `claude` silently in the background without opening windows, stealing focus, or touching the clipboard (ephemeral zero-persistence by default!).
-- **Multi-Computer VPS Switching (Long-press `DOWN`)**: control multiple computers (`MAC`, `LNX`, `WIN`) via `vps/spacelink_router.py`. Shows `VPS:MAC` / `VPS:LNX` when live, or explicit `VPS:MAC-OFF` + `MAC sleeping (Hold DN)` when sleeping (never silently auto-switches behind your back).
+- **Multi-User & Multi-Computer VPS Isolation (`vps/spacelink_router.py`)**: multiple people can safely share one VPS while each person's card can **only** reach their own computer(s) via unique per-user `auth_token` + isolated backend pools in `users.json` (plus double-checked host auth). Within your own pool, long-press `DOWN` switches between your PCs (`MAC` / `LNX` / `WIN`), showing explicit `VPS:<PC>-OFF` when sleeping.
 - **Wireless Dual-Slot A/B OTA**: SHA-256 verified updates over Wi-Fi/VPS (`ota_0` ↔ `ota_1`) with automatic bootloader rollback, keeping factory `nvs@0x9000` and `cardid@0x356000` completely untouched.
 - **Built-in Phone Wi-Fi Portal (`Spacelink-Setup`)**: double-click `DOWN` to configure Home Wi-Fi, Phone Hotspot, or Campus WPA2-Enterprise 802.1X (`eduroam`) directly from iPhone/Android, plus USB Plug-to-Share Wi-Fi.
 - **Anti-Stutter Read-Aloud TTS**: 32 KB (2.05s) ring buffer + 320 ms pre-buffer priming + G.711 μ-law streaming; mid-playback Mute/Read-Aloud toggle anytime.
@@ -65,16 +65,33 @@ Requires [ESP-IDF 5.5](https://docs.espressif.com/projects/esp-idf/) and the Spa
 ./ota_upgrade.sh wifi
 ```
 
-### Optional: Multi-Computer VPS Router (`vps/spacelink_router.py`)
-1. Copy `vps/spacelink_router.py` and your `~/.config/spacelink-voice/auth_token` to `/opt/spacelink-router/` on your VPS, open TCP port `18765`, and run `python3 /opt/spacelink-router/router.py`.
-2. From each computer, maintain a loopback SSH reverse tunnel:
-   - Mac (`MAC`): `ssh -N -R 127.0.0.1:18801:127.0.0.1:18765 root@<YOUR_VPS>`
-   - Linux (`LNX`): `ssh -N -R 127.0.0.1:18802:127.0.0.1:18765 root@<YOUR_VPS>`
-   - Windows (`WIN`): `ssh -N -R 127.0.0.1:18803:127.0.0.1:18765 root@<YOUR_VPS>`
-3. Provision your VPS endpoint & token once over USB:
+### Optional: Bring Your Own VPS — Multi-User & Multi-Device Router (`vps/spacelink_router.py`)
+No VPS address or credentials are bundled in this repository — **everyone connects their own VPS and their own devices** (and if multiple people share one VPS, each person is strictly isolated to only their own computer(s), with zero firmware changes required on v6.4 cards):
+
+#### Option A: One-Command Interactive Wizard (Linux / macOS)
+Run the wizard and enter **your own** VPS IP/domain, SSH port, username, and your devices (`NAME:PORT`, e.g. `MAC:18801,LNX:18802`):
+```bash
+./setup_vps_and_iphone.sh
+```
+It automatically deploys `spacelink_router.py` + `manage_users.py` + `systemd` service to your VPS, generates your unique 32-char personal `auth_token` (saved locally at `~/.config/spacelink-voice/auth_token`, never inside the repo), pairs your USB card if connected, and prints the exact SSH reverse tunnel command for each of your computers.
+
+#### Option B: Manual Setup (Any OS, including Windows)
+1. Copy `vps/spacelink_router.py` and `vps/manage_users.py` to `/opt/spacelink-router/` on **your own VPS**, open TCP port `18765`, and create isolated user account(s) (each user gets their own unique 32-char token and exclusive tunnel ports):
    ```bash
-   python host/provision_remote.py --vps <YOUR_VPS>:18765
+   python3 /opt/spacelink-router/manage_users.py add alice --backend MAC:18801 --backend LNX:18802
+   python3 /opt/spacelink-router/manage_users.py add bob   --backend LNX:18803 --backend WIN:18804:opt
+   python3 /opt/spacelink-router/manage_users.py list
    ```
+   See `vps/users.example.json` for the JSON schema. Start the router with `python3 /opt/spacelink-router/spacelink_router.py` (send `SIGHUP` to hot-reload `users.json` without restarting; if `users.json` is absent, legacy single-user `auth_token` mode still works).
+2. On **each of your own computers**, save **your own** personal token to `~/.config/spacelink-voice/auth_token` (`chmod 600`) — or run `python host/provision_remote.py --prompt-token --host-only` — and maintain loopback SSH reverse tunnel(s) to your assigned port(s):
+   - Your Mac (`MAC`): `ssh -N -R 127.0.0.1:18801:127.0.0.1:18765 root@<YOUR_VPS>`
+   - Your Linux (`LNX`): `ssh -N -R 127.0.0.1:18802:127.0.0.1:18765 root@<YOUR_VPS>`
+   - Your Windows (`WIN`): `ssh -N -R 127.0.0.1:18804:127.0.0.1:18765 root@<YOUR_VPS>`
+3. Pair **your own** card once over USB on any of your computers (pass `--vps` or `--prompt-vps` to enter your own VPS address):
+   ```bash
+   python host/provision_remote.py --prompt-vps
+   ```
+   *(For multi-user safety, `voice_daemon.py` does **not** automatically overwrite a plugged-in card's `auth_token` over USB unless `--sync-auth-usb` is explicitly passed.)*
 
 ---
 

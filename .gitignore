@@ -1,5 +1,9 @@
 # Secrets & private artifacts
 auth_token
+*.token
+users.json
+vps/users.json
+state.json
 *.zip
 *.pem
 *.key

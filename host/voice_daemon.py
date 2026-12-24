@@ -727,6 +727,7 @@ class DualModeVoiceDaemon:
         dry_run: bool,
         save_wav: Path | None,
         bg_ai_engine: str = "auto",
+        sync_auth_usb: bool = False,
     ) -> None:
         self.asr_engine = asr_engine
         self.explicit_port = explicit_port
@@ -735,6 +736,7 @@ class DualModeVoiceDaemon:
         self.force_auto_enter = force_auto_enter
         self.dry_run = dry_run
         self.save_wav = save_wav
+        self.sync_auth_usb = sync_auth_usb
         self.asr_lock = threading.Lock()
         self.auth_token = load_auth_token()
         self.tts = TTSStreamer()
@@ -831,7 +833,7 @@ class DualModeVoiceDaemon:
                 prof.get("password", ""),
                 prof.get("method", ""),
                 lan_ip,
-                self.auth_token,
+                self.auth_token if self.sync_auth_usb else "",
             ])
             sig = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
             if sig == prev_sig:
@@ -840,7 +842,9 @@ class DualModeVoiceDaemon:
             if lan_ip:
                 send_usb(f"SLV:HOST:{lan_ip}")
                 time.sleep(0.04)
-            if self.auth_token:
+            # Multi-user safety: do NOT silently overwrite a plugged-in card's auth_token
+            # unless explicitly enabled via --sync-auth-usb (use provision_remote.py to pair).
+            if self.sync_auth_usb and self.auth_token:
                 send_usb(f"SLV:AUTH:{self.auth_token}")
                 time.sleep(0.04)
 
@@ -1134,6 +1138,12 @@ def main() -> int:
     parser.add_argument("--auto-enter", action="store_true", help="Always press Enter after pasting")
     parser.add_argument("--dry-run", action="store_true", help="Print text only, do not paste into X11")
     parser.add_argument(
+        "--sync-auth-usb",
+        action="store_true",
+        default=os.environ.get("SPACELINK_SYNC_AUTH_USB", "").strip().lower() in ("1", "true", "yes"),
+        help="Push this computer's auth_token to any USB-connected card (disabled by default to prevent overwriting another user's card)",
+    )
+    parser.add_argument(
         "--save-wav",
         type=Path,
         default=Path(tempfile.gettempdir()) / "spacelink_last.wav",
@@ -1157,6 +1167,7 @@ def main() -> int:
         dry_run=args.dry_run,
         save_wav=args.save_wav,
         bg_ai_engine=args.bg_ai,
+        sync_auth_usb=args.sync_auth_usb,
     )
 
     def stop_handler(_sig, _frame):
@@ -1168,8 +1179,9 @@ def main() -> int:
         signal.signal(signal.SIGTERM, stop_handler)
 
     print(
-        f"[HOST] Ready v6.0 ({sys.platform}, USB + Wi-Fi/VPS + Wireless OTA + Antigravity/Codex/Claude, "
-        f"TCP auth={'ON' if daemon.auth_token else 'OFF'})!",
+        f"[HOST] Ready v6.4 ({sys.platform}, USB + Wi-Fi/VPS + Wireless OTA + Antigravity/Codex/Claude, "
+        f"TCP auth={'ON' if daemon.auth_token else 'OFF'}, "
+        f"USB auth auto-sync={'ON' if daemon.sync_auth_usb else 'OFF'})!",
         flush=True,
     )
     daemon.run()
