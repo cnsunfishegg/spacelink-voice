@@ -564,6 +564,19 @@ class ConfigAndToolingTests(unittest.TestCase):
                 d_optin._auto_sync_wifi(sent_optin.append, "")
                 self.assertIn("SLV:AUTH:my_secret_token_1234567890abcdef", sent_optin)
 
+    def test_linux_wm_class_and_ai_window_detection(self) -> None:
+        import platform_io
+
+        classes = platform_io._parse_xprop_wm_class(
+            'WM_CLASS(STRING) = "chatgpt (/home/user/.config/Codex)", "Chatgpt"\n'
+        )
+        self.assertEqual(classes, ["chatgpt (/home/user/.config/codex)", "chatgpt"])
+        self.assertTrue(platform_io.is_ai_window_info("chatgpt chatgpt"))
+        self.assertTrue(platform_io.is_ai_window_info("chatgpt (/home/user/.config/codex) chatgpt"))
+        self.assertFalse(platform_io.is_ai_window_info("google-chrome chatgpt - google chrome"))
+        self.assertFalse(platform_io.is_ai_window_info("firefox wechat"))
+        self.assertTrue(platform_io.is_ai_window_info("antigravity antigravity"))
+
 
 if __name__ == "__main__":
     unittest.main()
