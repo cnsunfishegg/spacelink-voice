@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-source /home/eggo/Documents/ChatGPT/spacelink/Spacelink/tools/activate.sh
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SDK_DIR="${SPACELINK_SDK_DIR:-$ROOT/../Spacelink}"
+if [[ -f "$SDK_DIR/tools/activate.sh" ]]; then
+  source "$SDK_DIR/tools/activate.sh"
+fi
 
 INIT_OTA=0
 PORT="/dev/ttyACM0"
