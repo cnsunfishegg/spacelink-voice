@@ -222,6 +222,42 @@ def notify_desktop(title: str, body: str) -> None:
         pass
 
 
+def _parse_xprop_wm_class(output: str) -> list[str]:
+    """Parse quoted strings from `xprop -id <wid> WM_CLASS` output."""
+    if "=" not in output:
+        return []
+    rhs = output.split("=", 1)[1]
+    return [m.lower() for m in re.findall(r'"([^"]+)"', rhs)]
+
+
+def _get_linux_window_classes(win_id: str, env: dict[str, str]) -> list[str]:
+    """Return lowercase WM_CLASS values for an X11 window (xprop primary, xdotool fallback)."""
+    try:
+        out = subprocess.check_output(
+            ["xprop", "-id", win_id, "WM_CLASS"],
+            env=env,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        ).decode(errors="ignore")
+        classes = _parse_xprop_wm_class(out)
+        if classes:
+            return classes
+    except Exception:
+        pass
+    try:
+        cls = subprocess.check_output(
+            ["xdotool", "getwindowclassname", win_id],
+            env=env,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        ).decode(errors="ignore").strip().lower()
+        if cls:
+            return [cls]
+    except Exception:
+        pass
+    return []
+
+
 def _paste_linux(text: str, auto_enter: bool) -> None:
     env = _get_x11_env()
     proc = subprocess.Popen(
@@ -237,15 +273,15 @@ def _paste_linux(text: str, auto_enter: bool) -> None:
     proc.wait(timeout=2.0)
     time.sleep(0.04)
 
-    win_class = ""
+    win_classes: list[str] = []
     try:
         win_id = subprocess.check_output(["xdotool", "getactivewindow"], env=env, stderr=subprocess.DEVNULL, timeout=1.5).decode().strip()
         if win_id:
-            win_class = subprocess.check_output(["xdotool", "getwindowclassname", win_id], env=env, stderr=subprocess.DEVNULL, timeout=1.5).decode().strip().lower()
+            win_classes = _get_linux_window_classes(win_id, env)
     except Exception:
         pass
 
-    paste_combo = "ctrl+shift+v" if win_class in LINUX_TERMINAL_CLASSES else "ctrl+v"
+    paste_combo = "ctrl+shift+v" if any(c in LINUX_TERMINAL_CLASSES for c in win_classes) else "ctrl+v"
     subprocess.run(["xdotool", "key", "--clearmodifiers", paste_combo], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False)
     if auto_enter:
         time.sleep(0.06)
@@ -345,6 +381,19 @@ AI_APP_KEYWORDS = (
 )
 
 
+BROWSER_APP_KEYWORDS = (
+    "google-chrome",
+    "chromium",
+    "firefox",
+    "brave",
+    "microsoft-edge",
+    "msedge",
+    "safari",
+    "opera",
+    "vivaldi",
+)
+
+
 def get_active_window_info() -> str:
     """Return lowercase foreground app/window name for smart AI-status detection."""
     try:
@@ -355,13 +404,15 @@ def get_active_window_info() -> str:
             ).decode(errors="ignore").strip()
             if not win_id:
                 return ""
-            wcls = subprocess.check_output(
-                ["xdotool", "getwindowclassname", win_id], env=env, stderr=subprocess.DEVNULL, timeout=1.0
-            ).decode(errors="ignore").strip()
-            wname = subprocess.check_output(
-                ["xdotool", "getwindowname", win_id], env=env, stderr=subprocess.DEVNULL, timeout=1.0
-            ).decode(errors="ignore").strip()
-            return f"{wcls} {wname}".lower()
+            wcls = " ".join(_get_linux_window_classes(win_id, env))
+            wname = ""
+            try:
+                wname = subprocess.check_output(
+                    ["xdotool", "getwindowname", win_id], env=env, stderr=subprocess.DEVNULL, timeout=1.0
+                ).decode(errors="ignore").strip()
+            except Exception:
+                pass
+            return f"{wcls} {wname}".strip().lower()
         if IS_MAC:
             app = subprocess.check_output(
                 ["osascript", "-e", 'tell application "System Events" to get name of first application process whose frontmost is true'],
@@ -384,11 +435,20 @@ def get_active_window_info() -> str:
     return ""
 
 
-def is_ai_app_focused() -> bool:
-    info = get_active_window_info()
+def is_ai_window_info(info: str) -> bool:
     if not info:
         return False
-    return any(k in info for k in AI_APP_KEYWORDS)
+    low = info.lower()
+    if any(k in low for k in AI_APP_KEYWORDS):
+        return True
+    # Native ChatGPT / Codex desktop app (avoid false THINK inside generic web browsers)
+    if "chatgpt" in low and not any(b in low for b in BROWSER_APP_KEYWORDS):
+        return True
+    return False
+
+
+def is_ai_app_focused() -> bool:
+    return is_ai_window_info(get_active_window_info())
 
 
 def type_text_to_os(text: str, source_tag: str, auto_enter: bool, dry_run: bool = False) -> None:
