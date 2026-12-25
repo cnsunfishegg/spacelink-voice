@@ -52,6 +52,22 @@ TOKEN_FILE = Path(os.environ.get("SLV_TOKEN_FILE", "/opt/spacelink-router/auth_t
 STATE_FILE = Path(os.environ.get("SLV_STATE_FILE", "/opt/spacelink-router/state.json"))
 
 
+def _enable_tcp_keepalive(sock: socket.socket, idle: int = 15, interval: int = 5, count: int = 3) -> None:
+    """Detect half-open/dead card TCP sockets quickly when Wi-Fi drops without FIN."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, idle)
+        elif hasattr(socket, "TCP_KEEPALIVE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, idle)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, interval)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, count)
+    except OSError:
+        pass
+
+
 @dataclass(frozen=True)
 class BackendConfig:
     name: str
@@ -651,6 +667,7 @@ async def start_router_server(
         sock = writer.get_extra_info("socket")
         if sock is not None:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            _enable_tcp_keepalive(sock)
 
         auth_res = await read_first_auth_frame(reader, config_holder["users"])
         if auth_res is None:
@@ -664,6 +681,20 @@ async def start_router_server(
 
         user, auth_frame = auth_res
         print(f"[ROUTER][AUTH] Card verified for user={user.user_id}: {peer}", flush=True)
+
+        # Immediately evict any stale/half-open previous session for this same user
+        # (common when the card switches Wi-Fi without sending TCP FIN).
+        for old_sess in list(active_sessions):
+            if old_sess.user.user_id == user.user_id:
+                old_sess._log(f"Replacing stale session {old_sess.peer} with new connection {peer}")
+                old_sess.closed = True
+                await old_sess._close_backend()
+                try:
+                    old_sess.card_w.close()
+                except Exception:
+                    pass
+                active_sessions.discard(old_sess)
+
         sess = CardRouterSession(
             reader,
             writer,

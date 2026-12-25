@@ -267,6 +267,47 @@ class MultiUserRouterAsyncTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await be_alice_lnx2.stop()
 
+    async def test_wifi_switch_evicts_stale_session_for_same_user_only(self) -> None:
+        """When Alice reconnects after a Wi-Fi switch, her stale session is evicted without affecting Bob."""
+        ar1, aw1 = await asyncio.open_connection("127.0.0.1", self.router_port)
+        aw1.write(router.build_auth_frame(self.alice_token))
+        await aw1.drain()
+        self.assertEqual(await self._read_line(ar1), "SLV:TGT:MAC:1")
+        self.assertEqual(await self._read_line(ar1), "SLV:PING")
+
+        br, bw = await asyncio.open_connection("127.0.0.1", self.router_port)
+        bw.write(router.build_auth_frame(self.bob_token))
+        await bw.drain()
+        self.assertEqual(await self._read_line(br), "SLV:TGT:LNX:2")
+        self.assertEqual(await self._read_line(br), "SLV:PING")
+
+        # Alice reconnects from a new Wi-Fi without closing aw1 (half-open ghost)
+        ar2, aw2 = await asyncio.open_connection("127.0.0.1", self.router_port)
+        aw2.write(router.build_auth_frame(self.alice_token))
+        await aw2.drain()
+        self.assertEqual(await self._read_line(ar2), "SLV:TGT:MAC:1")
+        self.assertEqual(await self._read_line(ar2), "SLV:PING")
+
+        # Old Alice session ar1 must be closed promptly (EOF)
+        eof = await asyncio.wait_for(ar1.read(64), timeout=2.0)
+        self.assertEqual(eof, b"")
+
+        # New Alice session AND Bob's session both keep working smoothly
+        aw2.write(make_frame(0x01, b"alice-after-wifi-switch"))
+        await aw2.drain()
+        self.assertEqual(await self._read_line(ar2), "SLV:OK:MAC:alice-after-wifi-switch")
+
+        bw.write(make_frame(0x01, b"bob-unaffected"))
+        await bw.drain()
+        self.assertEqual(await self._read_line(br), "SLV:OK:LNX:bob-unaffected")
+
+        for w in (aw1, aw2, bw):
+            w.close()
+            try:
+                await w.wait_closed()
+            except Exception:
+                pass
+
     async def test_invalid_token_and_bad_crc_rejected(self) -> None:
         # Unknown token
         r, w = await asyncio.open_connection("127.0.0.1", self.router_port)
@@ -576,6 +617,45 @@ class ConfigAndToolingTests(unittest.TestCase):
         self.assertFalse(platform_io.is_ai_window_info("google-chrome chatgpt - google chrome"))
         self.assertFalse(platform_io.is_ai_window_info("firefox wechat"))
         self.assertTrue(platform_io.is_ai_window_info("antigravity antigravity"))
+
+    def test_page_store_sender_race_and_wifi_batching(self) -> None:
+        stubs = {
+            "numpy": mock.MagicMock(),
+            "serial": mock.MagicMock(),
+            "asr_engine": mock.MagicMock(),
+            "agent_watcher": mock.MagicMock(),
+            "bg_ai": mock.MagicMock(),
+            "reply_renderer": mock.MagicMock(),
+            "tts_streamer": mock.MagicMock(),
+        }
+        with mock.patch.dict(sys.modules, stubs):
+            spec = importlib.util.spec_from_file_location("vd_page_test", REPO_ROOT / "host" / "voice_daemon.py")
+            assert spec and spec.loader
+            vd = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(vd)
+
+            ps = vd.PageStore(mock.MagicMock())
+            old_out: list[str] = []
+            new_out: list[str] = []
+            old_fn = old_out.append
+            new_fn = new_out.append
+            ps.set_sender("Wi-Fi", old_fn)
+            ps.set_sender("Wi-Fi", new_fn)
+            # Stale old connection exiting MUST NOT clear new_out
+            ps.set_sender("Wi-Fi", None, expected=old_fn)
+            self.assertIs(ps.wifi_sender, new_fn)
+
+            # Wi-Fi push_page coalesces P0 + PC... + PE into a single write call
+            ps.reply_pages = [["AAA", "BBB", "CCC"]]
+            self.assertTrue(ps.push_page(is_review=False, page_idx=0, commit_kind=1))
+            self.assertEqual(len(new_out), 1)
+            self.assertEqual(
+                new_out[0],
+                "SLV:P0:0:1\nSLV:PC:AAA\nSLV:PC:BBB\nSLV:PC:CCC\nSLV:PE:1",
+            )
+            # Active connection exiting clears properly
+            ps.set_sender("Wi-Fi", None, expected=new_fn)
+            self.assertIsNone(ps.wifi_sender)
 
 
 if __name__ == "__main__":
