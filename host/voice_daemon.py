@@ -251,11 +251,20 @@ class PageStore:
         if not enabled:
             self.tts.stop()
 
-    def set_sender(self, source_tag: str, sender: Callable[[str], None] | None) -> None:
+    def set_sender(
+        self,
+        source_tag: str,
+        sender: Callable[[str], None] | None,
+        expected: Callable[[str], None] | None = None,
+    ) -> None:
         with self.lock:
             if source_tag == "USB":
+                if sender is None and expected is not None and self.usb_sender is not expected:
+                    return
                 self.usb_sender = sender
             else:
+                if sender is None and expected is not None and self.wifi_sender is not expected:
+                    return
                 self.wifi_sender = sender
 
     def _active_sender(self) -> tuple[str, Callable[[str], None]] | tuple[None, None]:
@@ -289,12 +298,19 @@ class PageStore:
         if sender is None:
             return False
 
-        sender(f"SLV:P0:{page_idx}:{total}")
-        for chunk in chunks:
-            sender(f"SLV:PC:{chunk}")
-            if tag == "USB":
+        if tag == "USB":
+            sender(f"SLV:P0:{page_idx}:{total}")
+            for chunk in chunks:
+                sender(f"SLV:PC:{chunk}")
                 time.sleep(0.002)
-        sender(f"SLV:PE:{commit_kind}")
+            sender(f"SLV:PE:{commit_kind}")
+        else:
+            # Coalesce the full page into a single TCP write to avoid dozens of small
+            # TCP_NODELAY packets stalling on high-RTT VPS / high-DTIM Wi-Fi links.
+            lines = [f"SLV:P0:{page_idx}:{total}"]
+            lines.extend(f"SLV:PC:{chunk}" for chunk in chunks)
+            lines.append(f"SLV:PE:{commit_kind}")
+            sender("\n".join(lines))
         label = "REVIEW" if is_review else "REPLY"
         print(f"[{label}->{tag}] Sent page {page_idx + 1}/{total} ({len(chunks)} chunks, kind={commit_kind})", flush=True)
         return True
@@ -751,6 +767,7 @@ class DualModeVoiceDaemon:
                 time.sleep(0.5)
                 continue
             ser: serial.Serial | None = None
+            send_usb: Callable[[str], None] | None = None
             tx_lock = threading.Lock()
             try:
                 ser = serial.Serial(port=None, baudrate=115200, timeout=0.05, write_timeout=0.5)
@@ -810,7 +827,8 @@ class DualModeVoiceDaemon:
                 print(f"[USB] Disconnected ({exc}); waiting...", flush=True)
                 time.sleep(1.0)
             finally:
-                self.page_store.set_sender("USB", None)
+                if send_usb is not None:
+                    self.page_store.set_sender("USB", None, expected=send_usb)
                 if ser:
                     try:
                         ser.close()
@@ -889,13 +907,23 @@ class DualModeVoiceDaemon:
         conn.settimeout(0.2)
         try:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            if hasattr(socket, "TCP_KEEPIDLE"):
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15)
+            elif hasattr(socket, "TCP_KEEPALIVE"):
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 15)
+            if hasattr(socket, "TCP_KEEPINTVL"):
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+            if hasattr(socket, "TCP_KEEPCNT"):
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
         except OSError:
             pass
 
         def send_tcp(line: str) -> None:
             with tx_lock:
                 try:
-                    conn.sendall((line + "\n").encode("ascii", errors="ignore"))
+                    payload = line if line.endswith("\n") else (line + "\n")
+                    conn.sendall(payload.encode("ascii", errors="ignore"))
                 except OSError:
                     pass
 
@@ -920,6 +948,7 @@ class DualModeVoiceDaemon:
                 if session.authenticated and not registered:
                     self.page_store.set_sender("Wi-Fi", send_tcp)
                     send_tcp("SLV:PING")
+                    last_ping = time.monotonic()
                     registered = True
                 elif not session.authenticated and (time.monotonic() - connected_at) > 4.0:
                     print(f"[Wi-Fi] Closing unauthenticated client: {peer}", flush=True)
@@ -927,19 +956,22 @@ class DualModeVoiceDaemon:
                 try:
                     data = conn.recv(4096)
                 except socket.timeout:
-                    now = time.monotonic()
-                    if session.authenticated and not session.recording and not self.page_store.ota_active and (now - last_ping) >= 2.0:
-                        send_tcp("SLV:PING")
-                        last_ping = now
-                    continue
-                if not data:
-                    break
-                session.feed(data)
+                    data = None
+                if data is not None:
+                    if not data:
+                        break
+                    session.feed(data)
+                # Always keep heartbeats flowing (even during long speeches / continuous RX)
+                # so the VPS router's 15s backend freeze detector never drops an active turn.
+                now = time.monotonic()
+                if session.authenticated and not self.page_store.ota_active and (now - last_ping) >= 2.5:
+                    send_tcp("SLV:PING")
+                    last_ping = now
         except OSError as exc:
             print(f"[Wi-Fi] Client {peer} error: {exc}", flush=True)
         finally:
             if registered:
-                self.page_store.set_sender("Wi-Fi", None)
+                self.page_store.set_sender("Wi-Fi", None, expected=send_tcp)
             print(f"[Wi-Fi] Client disconnected: {peer}", flush=True)
             try:
                 conn.close()
